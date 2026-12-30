@@ -1,0 +1,1275 @@
+diff --git a/AltStore/AppDelegate.swift b/AltStore/AppDelegate.swift
+index eb41f3e..6a4311b 100644
+--- a/AltStore/AppDelegate.swift
++++ b/AltStore/AppDelegate.swift
+@@ -209,6 +209,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
+         #endif
+         
+         self.prepareForBackgroundFetch()
++        UpdateWatcher.shared.start()
+         
+         return true
+     }
+diff --git a/AltStore/Core/Components/Keychain.swift b/AltStore/Core/Components/Keychain.swift
+index bb4133f..2546b34 100644
+--- a/AltStore/Core/Components/Keychain.swift
++++ b/AltStore/Core/Components/Keychain.swift
+@@ -76,15 +76,21 @@ public class Keychain
+     @KeychainItem(key: "signingCertificateSerialNumber")
+     public var signingCertificateSerialNumber: String?
+     
+-    @KeychainItem(key: "identifier")
++    // "2": an identity registered with the old sign-in headers is refused by Apple (-29004),
++    // so it must not be reused. The old entries are left where they are.
++    @KeychainItem(key: "identifier2")
+     public var identifier: String?
+     
+-    @KeychainItem(key: "adiPb")
++    @KeychainItem(key: "adiPb2")
+     public var adiPb: String?
+ 
+     @KeychainItem(key: "deviceUDID")
+     public var deviceUDID: String?
+ 
++    /// What `UpdateWatcher` keeps up to date, with its token.
++    @KeychainItem(key: "autoUpdate")
++    public var autoUpdate: Data?
++
+     // MARK: - Dynamic Imported Certificates Storage
+ 
+     public subscript(certificateSerial serial: String) -> Data? {
+diff --git a/AltStore/Managing Apps/AppManager.swift b/AltStore/Managing Apps/AppManager.swift
+index 9397828..38f41d5 100644
+--- a/AltStore/Managing Apps/AppManager.swift	
++++ b/AltStore/Managing Apps/AppManager.swift	
+@@ -485,7 +485,7 @@ final class AppManager: ObservableObject, @unchecked Sendable
+         }
+     }
+ 
+-    private static func readAppMetadata(from url: URL, packageType: PackageType) throws -> (bundleIdentifier: String, name: String) {
++    static func readAppMetadata(from url: URL, packageType: PackageType) throws -> (bundleIdentifier: String, name: String) {
+         switch packageType {
+         case .ipa:
+             let reader = try Archive.Reader.open(at: url)
+diff --git a/AltStore/SceneDelegate.swift b/AltStore/SceneDelegate.swift
+index b3b01cf..c1bbe92 100644
+--- a/AltStore/SceneDelegate.swift
++++ b/AltStore/SceneDelegate.swift
+@@ -88,7 +88,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate
+     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>)
+     {
+         guard let context = URLContexts.first else { return }
+-        debugLog("[SceneDelegate] scene(_:openURLContexts:) called with URL: \(context.url)")
++        debugLog("[SceneDelegate] scene(_:openURLContexts:) called with URL: \(context.url.withoutQuery)")
+         URLHandler.shared.handle(context.url)
+     }
+ }
+diff --git a/SideStore/AppConstants.swift b/SideStore/AppConstants.swift
+index de03a9c..7995310 100644
+--- a/SideStore/AppConstants.swift
++++ b/SideStore/AppConstants.swift
+@@ -64,7 +64,7 @@ public enum AppConstants {
+     public enum Anisette {
+         public static let hiddenBaseDirectoryName     = ".anisette"
+         public static let appSupportSubdirectory      = "SideStore"
+-        public static let defaultDeviceSerialNumber   = "0"
++        public static let defaultDeviceSerialNumber   = Constants.Anisette.fallbackSerialNumber
+         public static let defaultODAMetadataURL       = URL(string: "https://zzz.haus/oda.json")!
+         public static var defaultODAMetadataURLString: String { defaultODAMetadataURL.absoluteString }
+ 
+diff --git a/SideStore/Core/Anisette/AnisetteConfigManager.swift b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+index 161f608..36d1e58 100644
+--- a/SideStore/Core/Anisette/AnisetteConfigManager.swift
++++ b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+@@ -168,7 +168,7 @@ public actor AnisetteConfigManager {
+     }
+ 
+     public func resolvedXcodeVersion() async -> String {
+-        return loadConfig().customXcodeVersion ?? "26.0 (26A242)"
++        return loadConfig().customXcodeVersion ?? Constants.GrandSlam.xcodeVersion
+     }
+     
+     public func saveConfig(_ config: AnisetteConfig) {
+diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
+index c426783..cfffc75 100644
+--- a/SideStore/Core/Auth/AuthManager.swift
++++ b/SideStore/Core/Auth/AuthManager.swift
+@@ -174,6 +174,7 @@ public final class AuthManager: @unchecked Sendable {
+                        anisetteData: ALTAnisetteData, 
+                        xcodeVersion: String, 
+                        machinePassword: String? = nil,
++                       refreshAnisetteData: (@Sendable () async throws -> ALTAnisetteData)? = nil,
+                        accountRepairHandler: DeveloperPortal.AccountRepairHandler = DeveloperPortal.defaultAccountRepairHandler,
+                        verificationHandler: DeveloperPortal.VerificationHandler?) async throws -> (ALTAccount, ALTAppleAPISession) 
+     {
+@@ -183,6 +184,7 @@ public final class AuthManager: @unchecked Sendable {
+             anisetteData: anisetteData, 
+             xcodeVersion: xcodeVersion, 
+             machinePassword: machinePassword,
++            refreshAnisetteData: refreshAnisetteData,
+             accountRepairHandler: accountRepairHandler, 
+             verificationHandler: verificationHandler
+         )
+diff --git a/SideStore/Core/Auth/DeveloperPortalProxy.swift b/SideStore/Core/Auth/DeveloperPortalProxy.swift
+index 97ac67f..9af21e0 100644
+--- a/SideStore/Core/Auth/DeveloperPortalProxy.swift
++++ b/SideStore/Core/Auth/DeveloperPortalProxy.swift
+@@ -94,10 +94,10 @@ public class DeveloperPortalProxy {
+         return try await ALTAppleAPI.shared.deleteDevice(device, team: team, session: session)
+     }
+ 
+-    public func fetchAppIDs(team: ALTTeam? = nil) async throws -> [ALTAppID] {
++    public func fetchAppIDs(team: ALTTeam? = nil, deviceType: ALTDeviceType = .iphone) async throws -> [ALTAppID] {
+         let session = try await self.getSession()
+         let team = try await self.getTeam(team)
+-        return try await ALTAppleAPI.shared.fetchAppIDs(for: team, session: session)
++        return try await ALTAppleAPI.shared.fetchAppIDs(for: team, deviceType: deviceType, session: session)
+     }
+ 
+     public func fetchAppIDs(for team: ALTTeam) async throws -> [ALTAppID] {
+@@ -105,17 +105,17 @@ public class DeveloperPortalProxy {
+     }
+ 
+     @discardableResult
+-    public func addAppID(name: String, bundleIdentifier: String, team: ALTTeam? = nil) async throws -> ALTAppID {
++    public func addAppID(name: String, bundleIdentifier: String, deviceType: ALTDeviceType = .iphone, team: ALTTeam? = nil) async throws -> ALTAppID {
+         let session = try await self.getSession()
+         let team = try await self.getTeam(team)
+-        return try await ALTAppleAPI.shared.addAppID(withName: name, bundleIdentifier: bundleIdentifier, team: team, session: session)
++        return try await ALTAppleAPI.shared.addAppID(withName: name, bundleIdentifier: bundleIdentifier, deviceType: deviceType, team: team, session: session)
+     }
+ 
+     @discardableResult
+-    public func updateAppID(_ appID: ALTAppID, team: ALTTeam? = nil) async throws -> ALTAppID {
++    public func updateAppID(_ appID: ALTAppID, deviceType: ALTDeviceType = .iphone, team: ALTTeam? = nil) async throws -> ALTAppID {
+         let session = try await self.getSession()
+         let team = try await self.getTeam(team)
+-        return try await ALTAppleAPI.shared.updateAppID(appID, team: team, session: session)
++        return try await ALTAppleAPI.shared.updateAppID(appID, deviceType: deviceType, team: team, session: session)
+     }
+ 
+     @discardableResult
+@@ -155,10 +155,10 @@ public class DeveloperPortalProxy {
+     }
+ 
+     @discardableResult
+-    public func assignAppID(_ appID: ALTAppID, to groups: [ALTAppGroup], team: ALTTeam? = nil) async throws -> ALTAppID {
++    public func assignAppID(_ appID: ALTAppID, to groups: [ALTAppGroup], deviceType: ALTDeviceType = .iphone, team: ALTTeam? = nil) async throws -> ALTAppID {
+         let session = try await self.getSession()
+         let team = try await self.getTeam(team)
+-        return try await ALTAppleAPI.shared.assign(appID, to: groups, team: team, session: session)
++        return try await ALTAppleAPI.shared.assignAppGroups(groups, to: appID, deviceType: deviceType, team: team, session: session)
+     }
+ 
+     @discardableResult
+@@ -253,6 +253,7 @@ class DeveloperPortalProxyWithAuth: DeveloperPortalProxy {
+                 anisetteData: ALTAnisetteData, 
+                 xcodeVersion: String, 
+                 machinePassword: String? = nil,
++                refreshAnisetteData: (@Sendable () async throws -> ALTAnisetteData)? = nil,
+                 accountRepairHandler: DeveloperPortal.AccountRepairHandler = DeveloperPortal.defaultAccountRepairHandler,
+                 verificationHandler: DeveloperPortal.VerificationHandler?) async throws -> (ALTAccount, ALTAppleAPISession) 
+     {
+@@ -262,6 +263,7 @@ class DeveloperPortalProxyWithAuth: DeveloperPortalProxy {
+             anisetteData: anisetteData,
+             xcodeVersion: xcodeVersion,
+             machinePassword: machinePassword,
++            refreshAnisetteData: refreshAnisetteData,
+             accountRepairHandler: accountRepairHandler,
+             verificationHandler: verificationHandler
+         )
+diff --git a/SideStore/Core/Auth/Flows/WatchRegistrationFlow.swift b/SideStore/Core/Auth/Flows/WatchRegistrationFlow.swift
+new file mode 100644
+index 0000000..40ee32e
+--- /dev/null
++++ b/SideStore/Core/Auth/Flows/WatchRegistrationFlow.swift
+@@ -0,0 +1,65 @@
++//
++//  WatchRegistrationFlow.swift
++//  SideStore
++//
++
++import Foundation
++import SideSign
++
++/// The iPhone part of an app was installed, but its watchOS part was not.
++struct WatchInstallError: LocalizedError {
++    let underlyingError: Error
++
++    var errorDescription: String? {
++        String(
++            format: NSLocalizedString("The iPhone app was installed, but the Apple Watch app was not. %@", comment: ""),
++            underlyingError.localizedDescription
++        )
++    }
++
++    var recoverySuggestion: String? {
++        NSLocalizedString("Keep your Apple Watch unlocked and near your iPhone, then refresh the app. If the Watch asks whether to trust SideStore, accept.", comment: "")
++    }
++}
++
++enum WatchRegistrationFlow {
++    /// Adds the paired Apple Watch to the team, because a profile only covers registered devices.
++    static func registerPairedWatch(for team: ALTTeam) async throws {
++        try await TaskChainCoalescer.shared.coalesce(key: "register_watch_\(team.identifier)") {
++            try await self.performRegistration(for: team)
++        }
++    }
++
++    private static func performRegistration(for team: ALTTeam) async throws {
++        let devices = try await DeveloperPortalProxy.shared.fetchDevices(for: team, types: .all)
++
++        let watch: (udid: String, name: String)
++        do {
++            watch = try await self.identifyPairedWatch()
++        } catch {
++            // Refreshing the iPhone app must not depend on the Watch being in reach.
++            guard devices.contains(where: { $0.type == .watch }) else { throw error }
++            debugLog("[WatchRegistrationFlow] Could not reach the Apple Watch, using the ones registered on the team: \(error)")
++            return
++        }
++
++        guard !devices.contains(where: { $0.identifier.caseInsensitiveCompare(watch.udid) == .orderedSame }) else {
++            debugLog("[WatchRegistrationFlow] The Apple Watch is registered on the team.")
++            return
++        }
++        try await DeveloperPortalProxy.shared.registerDevice(name: watch.name, identifier: watch.udid, type: .watch, team: team)
++        debugLog("[WatchRegistrationFlow] Registered the Apple Watch on the team.")
++    }
++
++    private static func identifyPairedWatch() async throws -> (udid: String, name: String) {
++        await CellularRefreshManager.shared.turnOffDataIfNeeded()
++        do {
++            let watch = try await identifyWatch()
++            await CellularRefreshManager.shared.turnOnDataIfNeeded(addOnDelay: 2.0)
++            return watch
++        } catch {
++            await CellularRefreshManager.shared.turnOnDataIfNeeded(addOnDelay: 2.0)
++            throw error
++        }
++    }
++}
+diff --git a/SideStore/Core/AutoUpdate/AppSignals.swift b/SideStore/Core/AutoUpdate/AppSignals.swift
+new file mode 100644
+index 0000000..ba091e3
+--- /dev/null
++++ b/SideStore/Core/AutoUpdate/AppSignals.swift
+@@ -0,0 +1,76 @@
++//
++//  AppSignals.swift
++//  SideStore
++//
++//  Copyright © 2026 SideStore. All rights reserved.
++//
++
++import Foundation
++
++/// Short messages between SideStore and an app that it keeps up to date.
++///
++/// They are Darwin notifications, which need no shared app group and carry no data. Their names are
++/// `<bundle ID of the installed app>.update.<word>`. SideStore says `ping`, `prepare` or `cancel`. The app answers
++/// a ping with `here`, and `prepare` with `ready` or `busy`. An app that isn't running, or doesn't know these
++/// messages, doesn't answer.
++@MainActor
++final class AppSignals {
++    static let shared = AppSignals()
++
++    enum Question: String {
++        /// Is the app running?
++        case ping
++        /// The app is about to be replaced: let go of the microphone and anything else that keeps it in use.
++        case prepare
++        /// The app won't be replaced after all.
++        case cancel
++    }
++
++    enum Answer: String, CaseIterable {
++        case here, ready, busy
++    }
++
++    private var answer: Answer?
++    private var observedBundleID: String?
++
++    private init() {}
++
++    func tell(_ question: Question, to bundleID: String) {
++        let name = CFNotificationName(Self.name(question.rawValue, bundleID) as CFString)
++        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), name, nil, nil, true)
++    }
++
++    /// Returns nil when no answer comes in time.
++    func ask(_ question: Question, of bundleID: String, seconds: Double = 3) async -> Answer? {
++        self.observe(bundleID)
++        self.answer = nil
++        self.tell(question, to: bundleID)
++
++        let end = Date().addingTimeInterval(seconds)
++        while self.answer == nil && Date() < end {
++            try? await Task.sleep(nanoseconds: 100_000_000)
++        }
++        return self.answer
++    }
++
++    nonisolated static func name(_ word: String, _ bundleID: String) -> String {
++        "\(bundleID).update.\(word)"
++    }
++
++    private func observe(_ bundleID: String) {
++        guard self.observedBundleID != bundleID else { return }
++        self.observedBundleID = bundleID
++
++        let center = CFNotificationCenterGetDarwinNotifyCenter()
++        let observer = Unmanaged.passUnretained(self).toOpaque() // lives as long as the app
++        CFNotificationCenterRemoveEveryObserver(center, observer)
++        for answer in Answer.allCases {
++            CFNotificationCenterAddObserver(center, observer, { _, _, name, _, _ in
++                guard let word = (name?.rawValue as String?)?.components(separatedBy: ".").last,
++                      let answer = Answer(rawValue: word)
++                else { return }
++                Task { @MainActor in AppSignals.shared.answer = answer }
++            }, Self.name(answer.rawValue, bundleID) as CFString, nil, .deliverImmediately)
++        }
++    }
++}
+diff --git a/SideStore/Core/AutoUpdate/UpdateWatcher.swift b/SideStore/Core/AutoUpdate/UpdateWatcher.swift
+new file mode 100644
+index 0000000..91b5c65
+--- /dev/null
++++ b/SideStore/Core/AutoUpdate/UpdateWatcher.swift
+@@ -0,0 +1,439 @@
++//
++//  UpdateWatcher.swift
++//  SideStore
++//
++//  Copyright © 2026 SideStore. All rights reserved.
++//
++
++@preconcurrency import UIKit
++import CoreData
++import SideSign
++#if !os(tvOS)
++import UserNotifications
++#endif
++
++/// Keeps one app up to date without anyone doing anything, for as long as SideStore is kept awake in the background.
++///
++/// The app sets it up with a link, which the user has to allow once:
++/// `sidestore://autoupdate?app=<its bundle ID>&feed=<https address>&token=<secret for the feed>`
++///
++/// Once a minute the feed gets a POST with `{"build": <installed build>}` and the token in `X-Update-Token`. It answers
++/// `{}`, or `{"build": <newer build>, "url": <where to download it>}`. Only a newer version of that same app is ever
++/// installed. While it is being used, the app can put off its replacement (see `AppSignals`), and it is opened again
++/// afterwards if it was running.
++@MainActor
++final class UpdateWatcher {
++    static let shared = UpdateWatcher()
++
++    struct Settings: Codable, Equatable {
++        /// As installed, so with the team ID that SideStore added.
++        var bundleID: String
++        var feed: URL
++        var token: String
++    }
++
++    private struct Offer: Decodable {
++        var build: Int?
++        var url: URL?
++    }
++
++    private struct Failure {
++        var build: Int
++        var count: Int
++        var nextTry: Date
++    }
++
++    enum WatchError: LocalizedError {
++        case feed(Int)
++        case differentApp(String)
++        case stillOld
++        case signInNeeded
++
++        var errorDescription: String? {
++            switch self {
++            case .feed(let status): return "The update address answered with error \(status)."
++            case .differentApp(let bundleID): return "The download is a different app (\(bundleID))."
++            case .stillOld: return "The new version was installed, but the old one is still there."
++            case .signInNeeded: return "Open SideStore and sign in with your Apple ID."
++            }
++        }
++    }
++
++    private static let checkInterval: Double = 60
++    /// Minutes until the next try after each failure. After the last one it waits for a newer build.
++    private static let retryMinutes: [Double] = [2, 10, 30, 120]
++
++    private(set) var settings: Settings?
++    /// What happened last, for the dialog that the setup link opens.
++    private(set) var status = "Not checked yet."
++
++    private var loop: Task<Void, Never>?
++    private var reopening: Task<Void, Never>?
++    private var failure: Failure?
++    private var wasRunning = false
++    private var remindedAboutBuild: Int?
++    private var refusedToken: String?
++    private var nextRenewal = Date.distantPast
++
++    private init() {
++        self.settings = Keychain.shared.autoUpdate.flatMap { try? JSONDecoder().decode(Settings.self, from: $0) }
++    }
++
++    // MARK: - Setting up
++
++    func start() {
++        guard self.loop == nil, self.settings != nil else { return }
++        debugLog("[UpdateWatcher] Started.")
++        self.loop = Task { [weak self] in
++            while !Task.isCancelled {
++                await self?.check()
++                try? await Task.sleep(nanoseconds: UInt64(Self.checkInterval * 1_000_000_000))
++            }
++        }
++    }
++
++    private func use(_ settings: Settings?) {
++        self.loop?.cancel()
++        self.loop = nil
++        self.failure = nil
++        self.remindedAboutBuild = nil
++        self.status = "Not checked yet."
++        self.settings = settings
++        Keychain.shared.autoUpdate = settings.flatMap { try? JSONEncoder().encode($0) }
++        self.start()
++    }
++
++    /// Handles the setup link. Any app or website can open one, so nothing changes until the user allows it.
++    func handleLink(_ query: [String: String]) -> Bool {
++        guard let bundleID = query["app"], !bundleID.isEmpty,
++              let feed = query["feed"].flatMap(URL.init(string:)), feed.scheme == "https", let host = feed.host,
++              let token = query["token"], !token.isEmpty
++        else { return false }
++
++        Task {
++            do { try await DatabaseManager.shared.start() } catch { debugLog("[UpdateWatcher] No database: \(error)") }
++            guard let presenter = await self.presenter() else { return }
++
++            guard let name = self.installedApp(bundleID)?.name else {
++                self.show(from: presenter, title: "App Not Found",
++                          message: "SideStore can only keep an app up to date that it installed itself (\(bundleID)).")
++                return
++            }
++            let isOn = self.settings?.bundleID == bundleID
++            let alert = UIAlertController(
++                title: isOn ? "\(name) Updates Itself" : "Keep \(name) Up to Date?",
++                message: isOn
++                    ? "\(self.status)\n\nSideStore checks \(host) once a minute."
++                    : "SideStore will check \(host) once a minute and install new versions of \(name) without asking. Only allow this if you just asked for it in \(name).",
++                preferredStyle: .alert
++            )
++            alert.addAction(UIAlertAction(title: isOn ? "Keep On" : "Allow", style: .default) { _ in
++                self.use(Settings(bundleID: bundleID, feed: feed, token: token))
++                guard !isOn else { return }
++                self.show(from: presenter, title: "Done",
++                          message: "Leave LocalDevVPN turned on and don't swipe SideStore away. After restarting your iPhone, open SideStore once.")
++            })
++            if isOn {
++                alert.addAction(UIAlertAction(title: "Turn Off", style: .destructive) { _ in self.use(nil) })
++            } else {
++                alert.addAction(UIAlertAction(title: "Don't Allow", style: .cancel))
++            }
++            presenter.present(alert, animated: true)
++        }
++        return true
++    }
++
++    /// The link can start SideStore, so its first screen may still be on its way.
++    private func presenter() async -> UIViewController? {
++        for _ in 0..<40 {
++            if UIApplication.shared.applicationState == .active, let presenter = UIApplication.shared.topViewController(),
++               !(presenter is UIAlertController), !presenter.isBeingPresented, !presenter.isBeingDismissed {
++                return presenter
++            }
++            try? await Task.sleep(nanoseconds: 250_000_000)
++        }
++        return nil
++    }
++
++    private func show(from presenter: UIViewController, title: String, message: String) {
++        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
++        alert.addAction(UIAlertAction(title: "OK", style: .default))
++        presenter.present(alert, animated: true)
++    }
++
++    // MARK: - Checking
++
++    private func installedApp(_ bundleID: String) -> InstalledApp? {
++        let predicate = NSPredicate(format: "%K == %@", #keyPath(InstalledApp.resignedBundleIdentifier), bundleID)
++        return InstalledApp.first(satisfying: predicate, in: DatabaseManager.shared.viewContext)
++    }
++
++    private func check() async {
++        guard let settings = self.settings else { return }
++        BackgroundServiceManager.ensureBackgroundServicesStarted()
++
++        var build: Int?
++        do {
++            try await DatabaseManager.shared.start()
++            guard let app = self.installedApp(settings.bundleID) else {
++                self.note("The app isn't installed.")
++                return
++            }
++            await self.renewIfNeeded()
++
++            let installed = Int(app.buildVersion) ?? 0
++            guard let offer = try await self.newest(after: installed), let newer = offer.build, let url = offer.url, newer > installed else {
++                self.note("Version \(installed) is the newest.")
++                return
++            }
++            build = newer
++            if let failure = self.failure, failure.build == newer, Date() < failure.nextTry { return }
++            guard !AppManager.shared.isActivelyManagingApp(withBundleID: app.bundleIdentifier) else { return }
++
++            // Before the download, which would be for nothing without a connection to the device.
++            if case .failure(let error) = await isMinimuxerReady() {
++                self.note("Version \(newer) is waiting: \(error.asOperationError.localizedDescription)")
++                if self.remindedAboutBuild != newer {
++                    self.remindedAboutBuild = newer
++                    self.notify("Version \(newer) of \(app.name) is ready", "Connect to Wi-Fi and turn on LocalDevVPN to get it.")
++                }
++                return
++            }
++
++            let file = try await self.download(url, build: newer)
++            let found = try AppManager.readAppMetadata(from: file, packageType: .ipa).bundleIdentifier
++            guard found == app.bundleIdentifier else {
++                try? FileManager.default.removeItem(at: file)
++                throw WatchError.differentApp(found)
++            }
++
++            // Replacing an app ends it, and a locked iPhone doesn't let it be opened again. So as long as it is running,
++            // it is replaced when the iPhone is unlocked.
++            for _ in 0..<200 where self.isLocked {
++                guard await AppSignals.shared.ask(.ping, of: settings.bundleID) != nil else { break }
++                self.note("Version \(newer) is waiting until the iPhone is unlocked.")
++                try? await Task.sleep(nanoseconds: 2_000_000_000)
++            }
++            if self.isLocked, await AppSignals.shared.ask(.ping, of: settings.bundleID) != nil { return }
++
++            try await self.signInIfNeeded()
++            self.note("Installing version \(newer).")
++            self.wasRunning = false
++            try await Self.install(file)
++
++            DatabaseManager.shared.viewContext.refreshAllObjects()
++            let now = self.installedApp(settings.bundleID)?.buildVersion ?? ""
++            guard now == String(newer) else { throw WatchError.stillOld }
++            self.failure = nil
++            try? FileManager.default.removeItem(at: file)
++            self.note("Installed version \(newer).")
++            self.notify("\(app.name) was updated", "It now has version \(newer).")
++            if self.wasRunning { self.reopen(settings.bundleID, name: app.name) }
++        } catch {
++            debugLog("[UpdateWatcher] Failed: \(error)")
++            self.note("Failed: \(error.localizedDescription)")
++            AppSignals.shared.tell(.cancel, to: settings.bundleID)
++            if let build { self.failed(build, error) }
++        }
++    }
++
++    private func failed(_ build: Int, _ error: Error) {
++        let count = (self.failure?.build == build ? self.failure?.count ?? 0 : 0) + 1
++        if count <= Self.retryMinutes.count {
++            let wait = Self.retryMinutes[count - 1] * 60
++            self.failure = Failure(build: build, count: count, nextTry: Date().addingTimeInterval(wait))
++        } else {
++            self.failure = Failure(build: build, count: count, nextTry: .distantFuture)
++            self.notify("Version \(build) couldn't be installed", error.localizedDescription)
++        }
++    }
++
++    private func note(_ text: String) {
++        let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
++        self.status = "\(time): \(text)"
++        debugLog("[UpdateWatcher] \(text)")
++    }
++
++    private var isLocked: Bool {
++        !UIApplication.shared.isProtectedDataAvailable
++    }
++
++    private func newest(after build: Int) async throws -> Offer? {
++        guard let settings = self.settings else { return nil }
++        var request = URLRequest(url: settings.feed, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
++        request.httpMethod = "POST"
++        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
++        request.setValue(settings.token, forHTTPHeaderField: "X-Update-Token")
++        request.httpBody = try JSONSerialization.data(withJSONObject: ["build": build])
++
++        let (data, response) = try await URLSession.shared.data(for: request, delegate: NoRedirects())
++        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
++        guard status == 200 else { throw WatchError.feed(status) }
++        return try JSONDecoder().decode(Offer.self, from: data)
++    }
++
++    /// Keeps the token from being passed on to another address.
++    private final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
++        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
++                        newRequest request: URLRequest) async -> URLRequest? {
++            nil
++        }
++    }
++
++    /// The file is kept until it is installed, so that trying again doesn't download it again.
++    private func download(_ url: URL, build: Int) async throws -> URL {
++        let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("AutoUpdate")
++        let file = folder.appendingPathComponent("\(build).ipa")
++        if FileManager.default.fileExists(atPath: file.path) { return file }
++
++        guard url.scheme == "https" else { throw URLError(.unsupportedURL) }
++        self.note("Downloading version \(build).")
++        let (temporary, response) = try await URLSession.shared.download(from: url)
++        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
++        guard status == 200 else { throw WatchError.feed(status) }
++        try? FileManager.default.removeItem(at: folder) // older versions
++        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
++        try FileManager.default.moveItem(at: temporary, to: file)
++        return file
++    }
++
++    nonisolated private static func install(_ file: URL) async throws {
++        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
++            _ = AppManager.shared.install(.url(file)) { result in
++                continuation.resume(with: result.map { _ in })
++            }
++        }
++    }
++
++    // MARK: - The app that is replaced
++
++    /// Called right before an app is replaced, by whatever installs it. Waits for up to ten minutes while it is busy.
++    func makeWay(for bundleID: String) async {
++        guard self.settings?.bundleID == bundleID else { return }
++        for _ in 0..<75 {
++            switch await AppSignals.shared.ask(.prepare, of: bundleID) {
++            case .busy:
++                self.wasRunning = true
++                try? await Task.sleep(nanoseconds: 5_000_000_000)
++            case .ready, .here:
++                self.wasRunning = true
++                try? await Task.sleep(nanoseconds: 1_500_000_000) // until iOS knows that the microphone is off
++                return
++            case nil:
++                return // not running, or in the background without anything to do
++            }
++        }
++    }
++
++    private func reopen(_ bundleID: String, name: String) {
++        self.reopening?.cancel()
++        self.reopening = Task {
++            let end = Date().addingTimeInterval(12 * 60 * 60)
++            var failures = 0
++            while !Task.isCancelled && Date() < end {
++                if await AppSignals.shared.ask(.ping, of: bundleID) != nil { return }
++                if !self.isLocked {
++                    do {
++                        try await launchApp(bundleID)
++                        return
++                    } catch {
++                        debugLog("[UpdateWatcher] Couldn't open \(bundleID): \(error)")
++                        failures += 1
++                        if failures == 3 {
++                            self.notify("Open \(name)", "It was updated and needs to be opened once.")
++                            return
++                        }
++                    }
++                }
++                try? await Task.sleep(nanoseconds: 2_000_000_000)
++            }
++        }
++    }
++
++    // MARK: - Apple ID
++
++    /// Apple ends a sign-in after a while. The stored password is enough for a new one, unless Apple wants a code.
++    private func signInIfNeeded() async throws {
++        do {
++            _ = try await DeveloperPortalProxy.shared.fetchDevices()
++            return
++        } catch let error as URLError {
++            throw error // no connection
++        } catch {
++            debugLog("[UpdateWatcher] Signing in again, because: \(error)")
++        }
++
++        // Not over and over: each try can make Apple send a code, or lock the account.
++        let token = AuthManager.shared.xcodeToken ?? ""
++        guard self.refusedToken != token else { throw WatchError.signInNeeded }
++        guard let appleID = AuthManager.shared.currentAppleID, let password = AuthManager.shared.password else {
++            throw self.signInRefused(token)
++        }
++        do {
++            let (_, session) = try await AuthManager.shared.signIn(
++                appleID: appleID,
++                password: password,
++                anisetteData: try await AnisetteProvider.fetch(),
++                xcodeVersion: await AnisetteConfigManager.shared.resolvedXcodeVersion(),
++                refreshAnisetteData: { try await AnisetteProvider.fetch() },
++                verificationHandler: nil
++            )
++            AuthManager.shared.adsid = session.dsid
++            AuthManager.shared.xcodeToken = session.authToken
++            debugLog("[UpdateWatcher] Signed in again.")
++        } catch let error as DeveloperPortalError {
++            debugLog("[UpdateWatcher] Couldn't sign in: \(error)")
++            throw self.signInRefused(token)
++        }
++    }
++
++    private func signInRefused(_ token: String) -> Error {
++        self.refusedToken = token
++        self.notify("SideStore needs you to sign in", "Open SideStore and sign in with your Apple ID, so that updates can go on.")
++        return WatchError.signInNeeded
++    }
++
++    // MARK: - Expiration
++
++    /// Apps signed with a free account stop working after 7 days. Renews them all when one has less than 3 days left.
++    private func renewIfNeeded() async {
++        guard Date() > self.nextRenewal else { return }
++        let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
++        let soon = Date().addingTimeInterval(3 * 24 * 60 * 60)
++        let isDue = await context.perform {
++            InstalledApp.fetchAppsForRefreshingAll(in: context).contains { $0.expirationDate < soon }
++        }
++        guard isDue, case .success = await isMinimuxerReady() else { return }
++
++        self.nextRenewal = Date().addingTimeInterval(6 * 60 * 60)
++        do {
++            try await self.signInIfNeeded()
++            try await Self.renew(in: context)
++            debugLog("[UpdateWatcher] Renewed the apps.")
++        } catch {
++            debugLog("[UpdateWatcher] Couldn't renew the apps: \(error)")
++        }
++    }
++
++    nonisolated private static func renew(in context: NSManagedObjectContext) async throws {
++        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
++            do {
++                let apps = InstalledApp.fetchAppsForRefreshingAll(in: context)
++                _ = try AppManager.shared.backgroundRefresh(apps) { result in
++                    continuation.resume(with: result.map { _ in })
++                }
++            } catch {
++                continuation.resume(throwing: error)
++            }
++        }
++    }
++
++    private func notify(_ title: String, _ body: String) {
++        #if !os(tvOS)
++        let content = UNMutableNotificationContent()
++        content.title = title
++        content.body = body
++        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "auto-update", content: content, trigger: nil))
++        #endif
++    }
++}
+diff --git a/SideStore/Core/DeviceApi/MinimuxerWrapper.swift b/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
+index 9dfb2c5..bd1c8b3 100644
+--- a/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
++++ b/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
+@@ -387,6 +387,39 @@ func safeFetchUDID(forceLive: Bool = false) async throws -> String {
+     return try await fetchUDID(forceLive: forceLive)
+ }
+ 
++/// The trust between this app and the Apple Watch. Contains a private key.
++private func watchPairRecordPath() throws -> String {
++    let directoryURL = FileManager.default.applicationSupportDirectory
++    try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
++    return directoryURL.appendingPathComponent("WatchPairRecord.plist").path
++}
++
++/// Reads the UDID and name of the paired Apple Watch. The Watch asks for trust the first time.
++func identifyWatch() async throws -> (udid: String, name: String) {
++    defer { debugLog("[SideStore] identifyWatch() completed") }
++    #if targetEnvironment(simulator)
++    throw OperationError.invalidParameters("Apple Watch is not available on simulator")
++    #else
++    debugLog("[SideStore] identifyWatch() invoked")
++    try await ensureMinimuxerReady()
++    let path = try watchPairRecordPath()
++    return try await withRemotePairingRetry {
++        try await minimuxer.core.identifyWatch(pairRecordPath: path)
++    }
++    #endif
++}
++
++func installWatchApp(at appURL: URL) async throws {
++    defer { debugLog("[SideStore] installWatchApp(appURL) completed") }
++    #if targetEnvironment(simulator)
++    debugLog("[SideStore] installWatchApp(appURL) is no-op on simulator")
++    #else
++    debugLog("[SideStore] installWatchApp(appURL) invoked")
++    // Not retried, because the Watch may still be installing an app whose transfer seemed to fail.
++    try await minimuxer.core.installWatchApp(at: appURL, pairRecordPath: watchPairRecordPath())
++    #endif
++}
++
+ func debugApp(_ appId: String) async throws {
+     defer { debugLog("[SideStore] debugApp(appId) completed") }
+     #if targetEnvironment(simulator)
+@@ -399,6 +432,20 @@ func debugApp(_ appId: String) async throws {
+     #endif
+ }
+ 
++/// Opens an installed app, also while SideStore is in the background. Fails when the device is locked.
++func launchApp(_ appId: String) async throws {
++    defer { debugLog("[SideStore] launchApp(appId) completed") }
++    #if targetEnvironment(simulator)
++    debugLog("[SideStore] launchApp(appId) is no-op on simulator")
++    #else
++    debugLog("[SideStore] launchApp(appId) invoked")
++    try await ensureMinimuxerReady()
++    try await withRemotePairingRetry {
++        try await minimuxer.core.launchApp(appId: appId)
++    }
++    #endif
++}
++
+ func safeDebugApp(_ appId: String) async throws {
+     try await ensureMinimuxerReady()
+     try await debugApp(appId)
+diff --git a/SideStore/Core/Operations/AppOperation.swift b/SideStore/Core/Operations/AppOperation.swift
+index 9de30ac..382e92b 100644
+--- a/SideStore/Core/Operations/AppOperation.swift
++++ b/SideStore/Core/Operations/AppOperation.swift
+@@ -9,6 +9,7 @@
+ 
+ import Foundation
+ import CoreData
++import SideSign
+ 
+ enum AppOperation: CustomStringConvertible
+ {
+@@ -84,6 +85,14 @@ enum AppOperation: CustomStringConvertible
+         return bundleIdentifier
+     }
+ 
++    /// A refresh normally installs new profiles on the iPhone only. The profile inside a Watch app can't
++    /// be replaced that way, so apps that contain one are signed and installed again.
++    var refreshesByReinstalling: Bool {
++        guard case .refresh(let app) = self else { return false }
++        let fileURL = app.managedObjectContext?.performAndWait { app.fileURL } ?? app.fileURL
++        return ALTApplication(fileURL: fileURL)?.watchApps.isEmpty == false
++    }
++
+     var loggedErrorOperation: LoggedError.Operation {
+         switch self
+         {
+diff --git a/SideStore/Core/Operations/OperationContexts.swift b/SideStore/Core/Operations/OperationContexts.swift
+index 50e29ea..d9f37e4 100644
+--- a/SideStore/Core/Operations/OperationContexts.swift
++++ b/SideStore/Core/Operations/OperationContexts.swift
+@@ -229,6 +229,7 @@ final class SharedPipelineContext: @unchecked Sendable
+ 
+     private var rawPendingProfiles: [String: PendingProfileBatch] = [:]
+     private var rawHasInjectedProfiles: Bool = false
++    private var rawWatchInstallErrors: [String: WatchInstallError] = [:]
+ 
+     var pendingProfiles: [String: PendingProfileBatch] {
+         get { lock.withLock { rawPendingProfiles } }
+@@ -250,6 +251,14 @@ final class SharedPipelineContext: @unchecked Sendable
+         set { lock.withLock { rawAppGroups = newValue } }
+     }
+ 
++    func setWatchInstallError(_ error: WatchInstallError, for bundleID: String) {
++        lock.withLock { rawWatchInstallErrors[bundleID] = error }
++    }
++
++    func watchInstallError(for bundleID: String) -> WatchInstallError? {
++        lock.withLock { rawWatchInstallErrors[bundleID] }
++    }
++
+     func appendAppID(_ appID: ALTAppID) {
+         lock.withLock { rawAppIDs = (rawAppIDs ?? []) + [appID] }
+     }
+diff --git a/SideStore/Core/Operations/OperationStepDefinition.swift b/SideStore/Core/Operations/OperationStepDefinition.swift
+index 804a3af..584dd88 100644
+--- a/SideStore/Core/Operations/OperationStepDefinition.swift
++++ b/SideStore/Core/Operations/OperationStepDefinition.swift
+@@ -262,7 +262,7 @@ struct PipelineStepDefinition {
+         case .resign:
+             return resign
+         case .refresh:
+-            return refresh
++            return operation.refreshesByReinstalling ? resign : refresh
+         case .activate:
+             return UserDefaults.standard.isLegacyDeactivationSupported ? activateLegacy : activate
+         case .deactivate:
+diff --git a/SideStore/Core/Operations/PipelineExecutor.swift b/SideStore/Core/Operations/PipelineExecutor.swift
+index 44c710e..6f8aea9 100644
+--- a/SideStore/Core/Operations/PipelineExecutor.swift
++++ b/SideStore/Core/Operations/PipelineExecutor.swift
+@@ -255,7 +255,7 @@ final class PipelineExecutor: @unchecked Sendable {
+             case .verifyCertificate:
+                 loggerType = VerifyCertificateOperation.self
+                 var willResign = true
+-                if case .refresh = appOperation { willResign = false }
++                if case .refresh = appOperation, !appOperation.refreshesByReinstalling { willResign = false }
+                 let step = try VerifyCertificateOperation(context: context, willResign: willResign)
+                 result = try await step.execute(parentProgress: progress)
+                 return nil
+diff --git a/SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift b/SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift
+index e0e2399..f722727 100644
+--- a/SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift
+@@ -34,7 +34,12 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
+ 
+         let appExtensions = targetAppBundle.appExtensions
+ 
++        let watchBundles = targetAppBundle.watchBundles
++
+         if let overrideProfile = self.context.overrideProvisioningProfile {
++            guard watchBundles.isEmpty else {
++                throw OperationError.invalidParameters("A custom provisioning profile can't be used for an app that contains an Apple Watch app.")
++            }
+             self.debugLog("[FetchProvisioningProfiles] Using override provisioning profile '\(overrideProfile.name)' (\(overrideProfile.uuid)) for \(effectiveBundleId)")
+             var profiles = [effectiveBundleId: overrideProfile]
+             if !self.context.useMainProfile, !appExtensions.isEmpty {
+@@ -59,19 +64,27 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
+         
+         var profiles = [effectiveBundleId: profile]
+         
+-        guard !self.context.useMainProfile, !appExtensions.isEmpty else {
++        // Bundles for Apple Watch always need a profile of their own.
++        let embeddedBundles = (self.context.useMainProfile ? [] : appExtensions.map { (bundle: $0, deviceType: DeveloperPortalProxy.currentDeviceType) })
++                            + watchBundles.map { (bundle: $0, deviceType: ALTDeviceType.watch) }
++
++        guard !embeddedBundles.isEmpty else {
+             self.setProgress(100)
+             self.debugLog("[FetchProvisioningProfiles] Total profiles prepared: \(profiles.count) -> keys: \(Array(profiles.keys))")
+             return profiles
+         }
+         
++        if !watchBundles.isEmpty {
++            try await WatchRegistrationFlow.registerPairedWatch(for: team)
++        }
++
+         self.setProgress(50)
+-        self.debugLog("[FetchProvisioningProfiles] Preparing profiles for \(appExtensions.count) app extensions...")
++        self.debugLog("[FetchProvisioningProfiles] Preparing profiles for \(embeddedBundles.count) app extensions and watch apps...")
+         try await withThrowingTaskGroup(of: (String, ALTProvisioningProfile).self) { group in
+-            for appExtension in appExtensions {
++            for (appExtension, deviceType) in embeddedBundles {
+                 group.addTask {
+                     self.verboseLog("[FetchProvisioningProfiles] Preparing extension profile for \(appExtension.bundleIdentifier)...")
+-                    let extProfile = try await self.provisionAndFetchProfile(for: appExtension, parentAppBundle: targetAppBundle, team: team)
++                    let extProfile = try await self.provisionAndFetchProfile(for: appExtension, parentAppBundle: targetAppBundle, deviceType: deviceType, team: team)
+                     // Use customized bundle ID if applicable
+                     let updatedExtensionBundleId = appExtension.bundleIdentifier.replacingOccurrences(of: targetAppBundle.bundleIdentifier, with: effectiveBundleId)
+                     self.verboseLog("[FetchProvisioningProfiles] Extension profile prepared for \(updatedExtensionBundleId)")
+@@ -80,7 +93,7 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
+             }
+             
+             var completedCount = 0
+-            let totalExtensions = appExtensions.count
++            let totalExtensions = embeddedBundles.count
+             let startProgress = self.progress.completedUnitCount
+             let endProgress: Int64 = 100
+             let range = endProgress - startProgress
+@@ -142,6 +155,7 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
+     
+     private func provisionAndFetchProfile(for targetAppBundle: ALTApplication,
+                                           parentAppBundle: ALTApplication?,
++                                          deviceType: ALTDeviceType = DeveloperPortalProxy.currentDeviceType,
+                                           team: ALTTeam) async throws -> ALTProvisioningProfile {
+         let parentID: String
+         if let preferredBundleID = await self.getPreferredBundleID(for: targetAppBundle, team: team) {
+@@ -174,18 +188,24 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
+         }
+         
+         self.debugLog("[FetchProvisioningProfiles] Registering App ID with name '\(preferredName)' and bundleID '\(bundleID)'...")
+-        let appID = try await self.registerAppID(for: targetAppBundle, name: preferredName, bundleIdentifier: bundleID, team: team)
++        let appID = try await self.registerAppID(for: targetAppBundle, name: preferredName, bundleIdentifier: bundleID, deviceType: deviceType, team: team)
+         self.debugLog("[FetchProvisioningProfiles] App ID registered successfully: \(appID.bundleIdentifier) (\(appID.identifier))")
+         
+-        self.debugLog("[FetchProvisioningProfiles] Updating features for App ID \(appID.bundleIdentifier)...")
+-        let updatedAppID = try await self.updateFeatures(for: appID, targetAppBundle: targetAppBundle, team: team)
+-        
+-        self.debugLog("[FetchProvisioningProfiles] Updating app groups for App ID \(updatedAppID.bundleIdentifier)...")
+-        let groupAppID = try await self.updateAppGroups(for: updatedAppID, targetAppBundle: targetAppBundle, team: team)
++        var groupAppID = appID
++        do {
++            self.debugLog("[FetchProvisioningProfiles] Updating features for App ID \(appID.bundleIdentifier)...")
++            let updatedAppID = try await self.updateFeatures(for: appID, targetAppBundle: targetAppBundle, deviceType: deviceType, team: team)
++            
++            self.debugLog("[FetchProvisioningProfiles] Updating app groups for App ID \(updatedAppID.bundleIdentifier)...")
++            groupAppID = try await self.updateAppGroups(for: updatedAppID, targetAppBundle: targetAppBundle, deviceType: deviceType, team: team)
++        } catch where deviceType == .watch {
++            // Apple can reject features for watchOS App IDs. The app still installs, without that feature.
++            self.debugLog("[FetchProvisioningProfiles] Continuing without features for watch App ID \(appID.bundleIdentifier): \(error.localizedDescription)")
++        }
+         
+         verboseLog(targetAppBundle.dumpMachOInfo())
+         self.debugLog("[FetchProvisioningProfiles] Fetching provisioning profile from Apple for App ID \(groupAppID.bundleIdentifier)...")
+-        let profile = try await DeveloperPortalProxy.shared.downloadProvisioningProfile(for: groupAppID, deviceType: DeveloperPortalProxy.currentDeviceType, team: team)
++        let profile = try await DeveloperPortalProxy.shared.downloadProvisioningProfile(for: groupAppID, deviceType: deviceType, team: team)
+         self.debugLog("[FetchProvisioningProfiles] Provisioning profile fetched for \(groupAppID.bundleIdentifier) (Name: \(profile.name), Expiration: \(String(describing: profile.expirationDate)))")
+         return profile
+     }
+@@ -197,6 +217,7 @@ private extension FetchProvisioningProfilesOperation{
+     func registerAppID(for targetAppBundle: ALTApplication,
+                                name: String,
+                                bundleIdentifier: String,
++                               deviceType: ALTDeviceType,
+                                team: ALTTeam) async throws -> ALTAppID {
+         let appIDs = try await TaskChainCoalescer.shared.coalesce(key: "fetch_app_ids_\(team.identifier)") {
+             if let cachedAppIDs = self.context.sharedContext.appIDs {
+@@ -210,7 +231,16 @@ private extension FetchProvisioningProfilesOperation{
+             return fetchedAppIDs
+         }
+         
+-        if let appID = appIDs.first(where: { $0.bundleIdentifier.lowercased() == bundleIdentifier.lowercased() }) {
++        func existingAppID(in appIDs: [ALTAppID]) -> ALTAppID? {
++            appIDs.first { $0.bundleIdentifier.lowercased() == bundleIdentifier.lowercased() }
++        }
++        var registeredAppID = existingAppID(in: appIDs)
++        if registeredAppID == nil, deviceType == .watch {
++            // The default list is the one for iOS, which may leave out App IDs added for watchOS.
++            registeredAppID = existingAppID(in: try await DeveloperPortalProxy.shared.fetchAppIDs(team: team, deviceType: deviceType))
++        }
++        
++        if let appID = registeredAppID {
+             self.debugLog("[FetchProvisioningProfiles] Found existing App ID on portal: \(appID.bundleIdentifier)")
+             return appID
+         } else {
+@@ -223,19 +253,21 @@ private extension FetchProvisioningProfilesOperation{
+             let appIDName = self.sanitizeAppIDName(name: name, bundleIdentifier: bundleIdentifier)
+             
+             self.debugLog("[FetchProvisioningProfiles] Calling DeveloperPortalProxy.shared.addAppID with name '\(appIDName)' and identifier '\(bundleIdentifier)'...")
+-            let appID = try await DeveloperPortalProxy.shared.addAppID(name: appIDName, bundleIdentifier: bundleIdentifier, team: team)
++            let appID = try await DeveloperPortalProxy.shared.addAppID(name: appIDName, bundleIdentifier: bundleIdentifier, deviceType: deviceType, team: team)
+             self.context.sharedContext.appendAppID(appID)
+             self.debugLog("[FetchProvisioningProfiles] Successfully registered new App ID '\(appID.bundleIdentifier)' on Apple portal.")
+             return appID
+         }
+     }
+     
+-    func updateFeatures(for appID: ALTAppID, targetAppBundle: ALTApplication, team: ALTTeam) async throws -> ALTAppID {
++    func updateFeatures(for appID: ALTAppID, targetAppBundle: ALTApplication, deviceType: ALTDeviceType, team: ALTTeam) async throws -> ALTAppID {
+         let bundleID = targetAppBundle.bundleIdentifier
+         var entitlements = self.context.customEntitlementsByBundleID[bundleID]
+             ?? targetAppBundle.entitlements
+-        for (key, value) in context.additionalEntitlements {
+-            entitlements[key] = value
++        if deviceType != .watch {
++            for (key, value) in context.additionalEntitlements {
++                entitlements[key] = value
++            }
+         }
+         
+         guard let allowedFeatures = team.type.allowedFeatures else {
+@@ -290,7 +322,7 @@ private extension FetchProvisioningProfilesOperation{
+         appID.features = targetFeatures
+         
+         do {
+-            let updated = try await DeveloperPortalProxy.shared.updateAppID(appID, team: team)
++            let updated = try await DeveloperPortalProxy.shared.updateAppID(appID, deviceType: deviceType, team: team)
+             self.verboseLog("[FetchProvisioningProfiles] Updated features for App ID \(updated.bundleIdentifier).")
+             return updated
+         } catch {
+@@ -299,12 +331,14 @@ private extension FetchProvisioningProfilesOperation{
+         }
+     }
+     
+-    func updateAppGroups(for appID: ALTAppID, targetAppBundle: ALTApplication, team: ALTTeam) async throws -> ALTAppID {
++    func updateAppGroups(for appID: ALTAppID, targetAppBundle: ALTApplication, deviceType: ALTDeviceType, team: ALTTeam) async throws -> ALTAppID {
+         let bundleID = targetAppBundle.bundleIdentifier
+         var entitlements = self.context.customEntitlementsByBundleID[bundleID]
+             ?? targetAppBundle.entitlements
+-        for (key, value) in self.context.additionalEntitlements {
+-            entitlements[key] = value
++        if deviceType != .watch {
++            for (key, value) in self.context.additionalEntitlements {
++                entitlements[key] = value
++            }
+         }
+                 
+         guard var applicationGroups = entitlements[ALTEntitlement.appGroups.rawValue] as? [String], !applicationGroups.isEmpty else {
+@@ -400,7 +434,7 @@ private extension FetchProvisioningProfilesOperation{
+                 groups.append(group)
+             }
+             
+-            try await DeveloperPortalProxy.shared.assignAppID(appID, to: Array(groups), team: team)
++            try await DeveloperPortalProxy.shared.assignAppID(appID, to: Array(groups), deviceType: deviceType, team: team)
+             let groupIDs = groups.map { $0.groupIdentifier }
+             self.debugLog("[FetchProvisioningProfiles] Assigned App ID \(appID.bundleIdentifier) to App Groups \(groupIDs.description).")
+             
+diff --git a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+index cf721ec..4422fa7 100644
+--- a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+@@ -184,6 +184,9 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+             self.handleSelfReinstallation(for: installedApp)
+         }
+         
++        // The app may still be in use, and iOS doesn't replace an app that is using the microphone.
++        await UpdateWatcher.shared.makeWay(for: resignedAppBundle.bundleIdentifier)
++
+         // Phase 2: App installation
+         if UserDefaults.standard.preferResignedIPA {
+             try await installIPA(bundleID)
+@@ -191,6 +194,18 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+             try await installAppBundle(bundleID, appName: resignedAppBundle.fileURL.lastPathComponent)
+         }
+         
++        // The iPhone app is installed at this point, so this must not fail the whole operation.
++        // PipelineRunner reports the error once the installed app has been saved.
++        do {
++            for watchApp in resignedAppBundle.watchApps {
++                self.debugLog("[InstallAppOperation] Installing \(watchApp.bundleIdentifier) on Apple Watch...")
++                try await installWatchApp(at: watchApp.fileURL)
++            }
++        } catch {
++            self.debugLog("[InstallAppOperation] Failed to install the Apple Watch app: \(error)")
++            self.context.sharedContext.setWatchInstallError(WatchInstallError(underlyingError: error), for: self.context.bundleIdentifier)
++        }
++        
+         self.setProgress(90)
+         
+         // Phase 3: Post-install CoreData write — update refreshedDate
+diff --git a/SideStore/Core/Operations/PipelineOperations/ResignAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/ResignAppOperation.swift
+index 970338f..3d31951 100644
+--- a/SideStore/Core/Operations/PipelineOperations/ResignAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/ResignAppOperation.swift
+@@ -58,7 +58,7 @@ final class ResignAppOperation: BasePipelineOperation<InstallAppOperationContext
+ 
+         let bundleIdentifier = context.targetBundleIdentifier
+         let finalBundleIdentifier: String
+-        if let profile = context.useMainProfile ? profiles.values.first : profiles[bundleIdentifier] {
++        if let profile = context.useMainProfile ? self.mainProfile(in: profiles) : profiles[bundleIdentifier] {
+             finalBundleIdentifier = profile.bundleIdentifier
+         } else {
+             finalBundleIdentifier = bundleIdentifier
+@@ -114,14 +114,43 @@ final class ResignAppOperation: BasePipelineOperation<InstallAppOperationContext
+             try self.prepare(appExtension, bundleID: updatedAppExBundleId, profiles: profiles, appexBundleIds: appexBundleIds)
+         }
+         
++        try self.prepareWatchBundles(in: appBundle, originalBundleID: targetAppBundle.bundleIdentifier, companionBundleID: finalBundleIdentifier, profiles: profiles)
++        
+         return appBundleURL
+     }
+     
++    // With `useMainProfile`, the only other profiles are those of Watch bundles.
++    private func mainProfile(in profiles: [String: ALTProvisioningProfile]) -> ALTProvisioningProfile? {
++        profiles[context.targetBundleIdentifier] ?? profiles.values.first
++    }
++    
++    private func prepareWatchBundles(in appBundle: ALTApplication, originalBundleID: String, companionBundleID: String, profiles: [String: ALTProvisioningProfile]) throws {
++        let watchBundles = appBundle.watchBundles
++        var newBundleIDs = [String: String]()
++        for watchBundle in watchBundles {
++            let identifier = watchBundle.bundleIdentifier.replacingOccurrences(of: originalBundleID, with: context.targetBundleIdentifier)
++            guard let profile = profiles[identifier] else {
++                throw OperationError.missingProvisioningProfile(reason: "No provisioning profile found for watch app '\(identifier)'.")
++            }
++            newBundleIDs[watchBundle.bundleIdentifier] = profile.bundleIdentifier
++        }
++        
++        for watchBundle in watchBundles {
++            guard let newBundleID = newBundleIDs[watchBundle.bundleIdentifier] else { continue }
++            try watchBundle.updateWatchIdentifiers(to: newBundleID, companionIdentifier: companionBundleID, watchAppIdentifiers: newBundleIDs)
++            
++            let codeSignatureURL = watchBundle.fileURL.appendingPathComponent("_CodeSignature")
++            if FileManager.default.fileExists(atPath: codeSignatureURL.path) {
++                try FileManager.default.removeItem(at: codeSignatureURL)
++            }
++        }
++    }
++    
+     private func prepare(_ appBundle: ALTApplication, bundleID identifier: String?, additionalInfoDictionaryValues: [String: Any] = [:], profiles: [String: ALTProvisioningProfile], appexBundleIds: [String: String]) throws {
+         guard let identifier else {
+             throw OperationError.invalidParameters("Bundle is missing bundle identifier.")
+         }
+-        guard let profile = context.useMainProfile ? profiles.values.first : profiles[identifier] else {
++        guard let profile = context.useMainProfile ? self.mainProfile(in: profiles) : profiles[identifier] else {
+             throw OperationError.missingProvisioningProfile(reason: "No provisioning profile found for identifier '\(identifier)'.")
+         }
+         guard var parser = try? InfoPlistParser(plistURL: appBundle.infoPlistURL) else {
+diff --git a/SideStore/Core/Operations/PipelineRunner.swift b/SideStore/Core/Operations/PipelineRunner.swift
+index a76344e..9dede27 100644
+--- a/SideStore/Core/Operations/PipelineRunner.swift
++++ b/SideStore/Core/Operations/PipelineRunner.swift
+@@ -263,6 +263,10 @@ final class PipelineRunner: Sendable
+                 debugLog("[AppManager] perform(): Failed to save InstalledApp to database. \(error.localizedDescription)")
+             }
+             
++            if let watchInstallError = group.sharedContext.watchInstallError(for: operation.bundleIdentifier) {
++                throw watchInstallError
++            }
++            
+             group.set(.success(result), forAppWithBundleIdentifier: bundleID)
+             debugLog("[AppManager] performOperation: Execution SUCCESS for app: \(operation.bundleIdentifier)")
+             
+diff --git a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+index 1ff9135..83aaae5 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+@@ -155,6 +155,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+             password: password,
+             anisetteData: anisetteData,
+             xcodeVersion: xcodeVersion,
++            refreshAnisetteData: { try await AnisetteProvider.fetch() },
+             accountRepairHandler: { url, message in
+                 await handler.accountRepair(url: url, message: message)
+             },
+diff --git a/SideStore/DeepLinks/URLHandler.swift b/SideStore/DeepLinks/URLHandler.swift
+index a21e245..81e64ea 100644
+--- a/SideStore/DeepLinks/URLHandler.swift
++++ b/SideStore/DeepLinks/URLHandler.swift
+@@ -15,7 +15,7 @@ class URLHandler {
+     
+     @discardableResult
+     func handle(_ url: URL) -> Bool {
+-        debugLog("[URLHandler] handle(_:) called with URL: \(url.absoluteString)")
++        debugLog("[URLHandler] handle(_:) called with URL: \(url.withoutQuery)")
+         if url.isFileURL {
+             return FileImportHandler.shared.handle(fileURL: url)
+         }
+@@ -82,6 +82,10 @@ class URLHandler {
+             }
+             return true
+             
++        case "autoupdate":
++            let queryItems = components.queryItems?.reduce(into: [String: String]()) { $0[$1.name.lowercased()] = $1.value } ?? [:]
++            return UpdateWatcher.shared.handleLink(queryItems)
++
+         case "certificate":
+             let queryItems = components.queryItems?.reduce(into: [String: String]()) { $0[$1.name.lowercased()] = $1.value } ?? [:]
+             guard let callbackTemplate = queryItems["callback_template"]?.removingPercentEncoding else { return false }
+@@ -96,3 +100,10 @@ class URLHandler {
+         }
+     }
+ }
++
++extension URL {
++    /// For the log. A link can hold a token.
++    var withoutQuery: String {
++        self.absoluteString.components(separatedBy: "?")[0]
++    }
++}
+diff --git a/SideStore/Views/Settings/Advanced/Anisette/AnisetteDataView.swift b/SideStore/Views/Settings/Advanced/Anisette/AnisetteDataView.swift
+index 5b13759..2c6fce8 100644
+--- a/SideStore/Views/Settings/Advanced/Anisette/AnisetteDataView.swift
++++ b/SideStore/Views/Settings/Advanced/Anisette/AnisetteDataView.swift
+@@ -395,7 +395,7 @@ struct AnisetteDataView: View {
+                                 title: "Xcode Version",
+                                 headerKey: "X-Xcode-Version",
+                                 text: $viewModel.customXcodeVersion,
+-                                placeholder: "26.0 (26A242)"
++                                placeholder: "27.0 (27A5218g)"
+                             )
+                         }
+                         .background(Color.settingsRowBackground)

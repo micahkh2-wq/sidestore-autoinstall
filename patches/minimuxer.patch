@@ -1,0 +1,255 @@
+diff --git a/DeviceGateway/DeviceGatewayAPI.swift b/DeviceGateway/DeviceGatewayAPI.swift
+index 0a581fb..d34e2ee 100644
+--- a/DeviceGateway/DeviceGatewayAPI.swift
++++ b/DeviceGateway/DeviceGatewayAPI.swift
+@@ -52,9 +52,16 @@ public protocol DeviceGatewayAPI: AnyObject, Sendable {
+     func sendAppBundleAfc(bundleId: String, appURL: URL) async throws
+     func installIpa(bundleId: String) async throws
+     func installAppBundle(bundleId: String, appName: String) async throws
++    /// Reads the UDID and name of the paired Apple Watch. The Watch asks for trust the first time.
++    /// `pairRecordPath` is where the resulting pair record, which holds a private key, is kept.
++    func identifyWatch(pairRecordPath: String) async throws -> (udid: String, name: String)
++    /// Installs a signed watchOS app on the paired Apple Watch.
++    func installWatchApp(at appURL: URL, pairRecordPath: String) async throws
+     func wipeContainer(identifier: String) async throws
+ 
+     func debugApp(appId: String) async throws
++    /// Opens an installed app. Fails when the device is locked.
++    func launchApp(appId: String) async throws
+     func debugProcess(pid: UInt32) async throws
+ 
+     func performHeartbeat(interval: UInt64) async throws -> UInt64
+diff --git a/DeviceGateway/idevice/IdeviceGateway.swift b/DeviceGateway/idevice/IdeviceGateway.swift
+index e9310d0..11e0540 100644
+--- a/DeviceGateway/idevice/IdeviceGateway.swift
++++ b/DeviceGateway/idevice/IdeviceGateway.swift
+@@ -972,6 +972,62 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
+         }
+     }
+ 
++    /// Shown on the Apple Watch when it asks whether to trust this app.
++    private static let watchHostName = "SideStore"
++
++    /// Runs `action` with the current tunnel, which nothing else can use or free in the meantime.
++    /// The Watch can keep a tunnel busy for minutes, and other operations free `adapter` when they fail.
++    private func performWithWatch(
++        operation: String,
++        action: (OpaquePointer, OpaquePointer) -> UnsafeMutablePointer<IdeviceFfiError>?
++    ) throws {
++        debugLog("[IdeviceGateway] \(operation)() called")
++        try verifyInitialized()
++        guard pairingFileType == .rppairing else {
++            throw IdeviceGatewayError(.unsupportedOperation, reason: "\(operation) is only supported in .rppairing mode")
++        }
++        try ensureRPConnection()
++        guard let adapter = self.adapter, let handshake = self.handshake else {
++            throw IdeviceGatewayError(.noConnection)
++        }
++        self.adapter = nil
++        self.handshake = nil
++        defer {
++            rsd_handshake_free(handshake)
++            adapter_free(adapter)
++        }
++
++        if let err = action(adapter, handshake) {
++            defer { idevice_error_free(err) }
++            let msg = self.getErrorMessage(from: err)
++            debugLog("[IdeviceGateway] \(operation)() failed: \(msg)")
++            throw IdeviceGatewayError(.serviceError, reason: msg)
++        }
++        debugLog("[IdeviceGateway] \(operation)() succeeded")
++    }
++
++    private func syncIdentifyWatch(pairRecordPath: String) throws -> (udid: String, name: String) {
++        var udidPtr: UnsafeMutablePointer<CChar>? = nil
++        var namePtr: UnsafeMutablePointer<CChar>? = nil
++        defer {
++            idevice_string_free(udidPtr)
++            idevice_string_free(namePtr)
++        }
++        try performWithWatch(operation: "identifyWatch") { adapter, handshake in
++            watch_app_identify_rsd(adapter, handshake, pairRecordPath, Self.watchHostName, &udidPtr, &namePtr)
++        }
++        guard let udid = udidPtr.map({ String(cString: $0) }), let name = namePtr.map({ String(cString: $0) }) else {
++            throw IdeviceGatewayError(.serviceError, reason: "The Apple Watch did not return its UDID")
++        }
++        return (udid: udid, name: name)
++    }
++
++    private func syncInstallWatchApp(at appURL: URL, pairRecordPath: String) throws {
++        try performWithWatch(operation: "installWatchApp") { adapter, handshake in
++            watch_app_install_rsd(adapter, handshake, appURL.path, pairRecordPath, Self.watchHostName)
++        }
++    }
++
+     private func getAppPaths(appId: String) throws -> (container: String, bundlePath: String, executableName: String?) {
+         debugLog("[IdeviceGateway] getAppPaths() called, appId: \(appId)")
+         return try performWithEitherService(
+@@ -1267,6 +1323,34 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
+         }
+     }
+ 
++    private func syncLaunchApp(appId: String) throws {
++        debugLog("[IdeviceGateway] launchApp() called, appId: \(appId), mode: .\(pairingFileType)")
++        try verifyInitialized()
++        guard pairingFileType == .rppairing else {
++            throw IdeviceGatewayError(.unsupportedOperation, reason: "launchApp is only supported in .rppairing mode")
++        }
++        try performWithService(
++            connect: remote_server_connect_rsd,
++            cleanup: remote_server_free,
++            serviceName: "instruments"
++        ) { server in
++            var control: OpaquePointer? = nil
++            var err = process_control_new(server, &control)
++            defer { process_control_free(control) }
++            if err == nil {
++                var pid: UInt64 = 0
++                err = process_control_launch_app(control, appId, nil, 0, nil, 0, false, false, &pid)
++            }
++            if let err {
++                defer { idevice_error_free(err) }
++                let msg = self.getErrorMessage(from: err)
++                debugLog("[IdeviceGateway] launchApp() failed: \(msg)")
++                throw IdeviceGatewayError(.serviceError, reason: "Failed to open \(appId): \(msg)")
++            }
++        }
++        debugLog("[IdeviceGateway] launchApp() succeeded")
++    }
++
+     private func syncDebugProcess(pid: UInt32) throws {
+         debugLog("[IdeviceGateway] debugProcess() called, pid: \(pid), mode: .\(pairingFileType)")
+         try verifyInitialized()
+@@ -2353,12 +2437,30 @@ extension IdeviceGateway {
+         }
+     }
+ 
++    public func identifyWatch(pairRecordPath: String) async throws -> (udid: String, name: String) {
++        try await withFFIDispatch {
++            try self.syncIdentifyWatch(pairRecordPath: pairRecordPath)
++        }
++    }
++
++    public func installWatchApp(at appURL: URL, pairRecordPath: String) async throws {
++        try await withFFIDispatch {
++            try self.syncInstallWatchApp(at: appURL, pairRecordPath: pairRecordPath)
++        }
++    }
++
+     public func debugApp(appId: String) async throws {
+         try await withFFIDispatch {
+             try self.syncDebugApp(appId: appId)
+         }
+     }
+ 
++    public func launchApp(appId: String) async throws {
++        try await withFFIDispatch {
++            try self.syncLaunchApp(appId: appId)
++        }
++    }
++
+     public func debugProcess(pid: UInt32) async throws {
+         try await withFFIDispatch {
+             try self.syncDebugProcess(pid: pid)
+diff --git a/DeviceGateway/libimobiledevice/LibimobiledeviceGateway.swift b/DeviceGateway/libimobiledevice/LibimobiledeviceGateway.swift
+index 44de525..b07204c 100644
+--- a/DeviceGateway/libimobiledevice/LibimobiledeviceGateway.swift
++++ b/DeviceGateway/libimobiledevice/LibimobiledeviceGateway.swift
+@@ -1458,6 +1458,18 @@ extension LibimobiledeviceGateway {
+         }
+     }
+ 
++    public func identifyWatch(pairRecordPath: String) async throws -> (udid: String, name: String) {
++        throw LibimobiledeviceGatewayError(.unsupportedOperation, reason: "identifyWatch (RemotePairing is not supported on pure Lockdown gateway)")
++    }
++
++    public func installWatchApp(at appURL: URL, pairRecordPath: String) async throws {
++        throw LibimobiledeviceGatewayError(.unsupportedOperation, reason: "installWatchApp (RemotePairing is not supported on pure Lockdown gateway)")
++    }
++
++    public func launchApp(appId: String) async throws {
++        throw LibimobiledeviceGatewayError(.unsupportedOperation, reason: "launchApp (not supported on pure Lockdown gateway)")
++    }
++
+     public func debugApp(appId: String) async throws {
+         try await withFFIDispatch {
+             try self.syncDebugApp(appId: appId)
+diff --git a/Sources/MinimuxerApi.swift b/Sources/MinimuxerApi.swift
+index 419b667..1253b2c 100644
+--- a/Sources/MinimuxerApi.swift
++++ b/Sources/MinimuxerApi.swift
+@@ -113,9 +113,16 @@ public protocol MinimuxerAPI: AnyObject {
+     func sendAppBundleAfc(bundleId: String, appURL: URL) async throws
+     func installIpa(bundleId: String) async throws
+     func installAppBundle(bundleId: String, appName: String) async throws
++    /// Reads the UDID and name of the paired Apple Watch. The Watch asks for trust the first time.
++    /// `pairRecordPath` is where the resulting pair record, which holds a private key, is kept.
++    func identifyWatch(pairRecordPath: String) async throws -> (udid: String, name: String)
++    /// Installs a signed watchOS app on the paired Apple Watch.
++    func installWatchApp(at appURL: URL, pairRecordPath: String) async throws
+     func removeApp(bundleId: String) async throws
+     func wipeContainer(identifier: String) async throws
+     func debugApp(appId: String) async throws
++    /// Opens an installed app. Fails when the device is locked.
++    func launchApp(appId: String) async throws
+     func attachDebugger(pid: UInt32) async throws
+     func installProvisioningProfile(profile: Data) async throws
+     func removeProvisioningProfile(id: String) async throws
+diff --git a/Sources/MinimuxerError.swift b/Sources/MinimuxerError.swift
+index 7ad62e6..296008a 100644
+--- a/Sources/MinimuxerError.swift
++++ b/Sources/MinimuxerError.swift
+@@ -61,6 +61,7 @@ public enum MinimuxerError: Error, Equatable, CustomStringConvertible, Localized
+     case rwAfc(String)
+     case installApp(String)
+     case uninstallApp(String)
++    case watch(String)
+ 
+     case createMisagent(String)
+     case profileInstall(String)
+@@ -111,6 +112,7 @@ public enum MinimuxerError: Error, Equatable, CustomStringConvertible, Localized
+         case .rwAfc(let r): return "RwAfc: \(r)"
+         case .installApp(let msg): return "InstallApp(\(msg))"
+         case .uninstallApp(let r): return "UninstallApp: \(r)"
++        case .watch(let r): return "Watch: \(r)"
+         case .createMisagent(let r): return "CreateMisagent: \(r)"
+         case .profileInstall(let r): return "ProfileInstall: \(r)"
+         case .profileRemove(let r): return "ProfileRemove: \(r)"
+diff --git a/Sources/MinimuxerImpl.swift b/Sources/MinimuxerImpl.swift
+index 4c05971..b68d38e 100644
+--- a/Sources/MinimuxerImpl.swift
++++ b/Sources/MinimuxerImpl.swift
+@@ -442,6 +442,18 @@ final internal class MinimuxerImpl: MinimuxerAPI {
+         }
+     }
+ 
++    func identifyWatch(pairRecordPath: String) async throws(MinimuxerError) -> (udid: String, name: String) {
++        try await runWithChecks("while identifying Apple Watch", catchAll: MinimuxerError.watch) {
++            try await self.gateway.identifyWatch(pairRecordPath: pairRecordPath)
++        }
++    }
++
++    func installWatchApp(at appURL: URL, pairRecordPath: String) async throws(MinimuxerError) {
++        try await runWithChecks("while installing Apple Watch app", catchAll: MinimuxerError.watch) {
++            try await self.gateway.installWatchApp(at: appURL, pairRecordPath: pairRecordPath)
++        }
++    }
++
+     func removeApp(bundleId: String) async throws(MinimuxerError) {
+         try await runWithChecks("while removing App", catchAll: MinimuxerError.uninstallApp) {
+             try await self.gateway.removeApp(bundleId: bundleId)
+@@ -461,6 +473,13 @@ final internal class MinimuxerImpl: MinimuxerAPI {
+         }
+     }
+ 
++    func launchApp(appId: String) async throws(MinimuxerError) {
++        try await runWithChecks("while opening App", catchAll: MinimuxerError.createDebug) {
++            try await self.ensureDDIMounted()
++            try await self.gateway.launchApp(appId: appId)
++        }
++    }
++
+     func attachDebugger(pid: UInt32) async throws(MinimuxerError) {
+         try await runWithChecks("while debugging process", catchAll: MinimuxerError.createDebug) {
+             try await self.ensureDDIMounted()

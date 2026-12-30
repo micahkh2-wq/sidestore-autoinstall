@@ -1,0 +1,697 @@
+diff --git a/ffi/Cargo.toml b/ffi/Cargo.toml
+index 54d0c4d..1fd3b55 100644
+--- a/ffi/Cargo.toml
++++ b/ffi/Cargo.toml
+@@ -79,6 +79,7 @@ tunnel_tcp_stack_pcap = ["idevice/tunnel_tcp_stack_pcap", "tunnel_tcp_stack"]
+ tss = ["idevice/tss"]
+ tunneld = ["idevice/tunneld"]
+ usbmuxd = ["idevice/usbmuxd", "dep:futures"]
++watch_app = ["companion_proxy", "core_device_proxy", "pair", "rsd", "dep:uuid"]
+ wda = ["idevice/wda", "dep:serde_json"]
+ xpc = ["idevice/xpc"]
+ screenshotr = ["idevice/screenshotr"]
+@@ -151,7 +152,8 @@ default = [
+   "heartbeat",
+   "mobile_image_mounter",
+   "tss",
+-  "house_arrest"
++  "house_arrest",
++  "watch_app"
+ ]
+ 
+ [build-dependencies]
+diff --git a/ffi/src/lib.rs b/ffi/src/lib.rs
+index 1837e76..28d14de 100644
+--- a/ffi/src/lib.rs
++++ b/ffi/src/lib.rs
+@@ -82,6 +82,8 @@ pub mod tunnel_provider;
+ #[cfg(feature = "usbmuxd")]
+ pub mod usbmuxd;
+ pub mod util;
++#[cfg(feature = "watch_app")]
++pub mod watch_app;
+ #[cfg(feature = "wda")]
+ pub mod wda;
+ #[cfg(feature = "wda")]
+diff --git a/ffi/src/watch_app.rs b/ffi/src/watch_app.rs
+new file mode 100644
+index 0000000..5d5da54
+--- /dev/null
++++ b/ffi/src/watch_app.rs
+@@ -0,0 +1,656 @@
++//! Installs the watchOS app embedded in an iPhone app on the paired Apple Watch.
++//!
++//! The Watch is reached through the iPhone: companion_proxy forwards the Watch's lockdown and
++//! streaming_zip_conduit ports to ports on the iPhone, which are opened over the RSD tunnel.
++//!
++//! The transfer protocol is ported from the isideload fork in WatchBridge.
++//! Copyright (c) 2025 nab138, MIT License: permission is granted, free of charge, to deal in the
++//! Software without restriction, provided this copyright and permission notice are included. The
++//! Software is provided "as is", without warranty of any kind.
++
++use std::{
++    ffi::{CStr, CString, c_char},
++    future::Future,
++    path::{Path, PathBuf},
++    ptr::null_mut,
++    time::Duration,
++};
++
++use idevice::{
++    Idevice, IdeviceError, RsdService as _, companion_proxy::CompanionProxy,
++    lockdown::LockdownClient, pairing_file::PairingFile, provider::RsdProvider, rsd::RsdHandshake,
++};
++use plist::{Dictionary, Value};
++
++use crate::{
++    IdeviceFfiError, core_device_proxy::AdapterHandle, ffi_err, rsd::RsdHandshakeHandle,
++    run_sync_local,
++};
++
++const LABEL: &str = "idevice-watch";
++const LOCKDOWN_PORT: u16 = 62078;
++const LOCKDOWN_SERVICE: &str = "com.apple.mobile.lockdownd";
++const ZIP_SERVICE: &str = "com.apple.streaming_zip_conduit";
++
++const STEP_TIMEOUT: Duration = Duration::from_secs(30);
++/// Long enough to notice and accept the trust prompt on the Watch.
++const PAIR_TIMEOUT: Duration = Duration::from_secs(120);
++/// watchOS reports progress while installing. Silence for this long means it is out of reach.
++const PROGRESS_TIMEOUT: Duration = Duration::from_secs(180);
++
++const CONNECT_ATTEMPTS: usize = 20;
++const CONNECT_DELAY: Duration = Duration::from_millis(50);
++const INSTALL_ATTEMPTS: usize = 7;
++const INSTALL_FIRST_DELAY: Duration = Duration::from_millis(400);
++const INSTALL_MAX_DELAY: Duration = Duration::from_millis(2500);
++const SEND_CHUNK: usize = 32 * 1024;
++
++const CENTRAL_DIRECTORY_HEADER: &[u8] = &[0x50, 0x4b, 0x01, 0x02];
++const ZIP_EXTRA: &[u8] = &[
++    0x55, 0x54, 0x0d, 0x00, 0x07, 0xf3, 0xa2, 0xec, 0x60, 0xf6, 0xa2, 0xec, 0x60, 0xf3, 0xa2, 0xec,
++    0x60, 0x75, 0x78, 0x0b, 0x00, 0x01, 0x04, 0xf5, 0x01, 0x00, 0x00, 0x04, 0x14, 0x00, 0x00, 0x00,
++];
++
++async fn step<T>(
++    timeout: Duration,
++    operation: impl Future<Output = Result<T, IdeviceError>>,
++) -> Result<T, IdeviceError> {
++    tokio::time::timeout(timeout, operation)
++        .await
++        .map_err(|_| IdeviceError::Timeout)?
++}
++
++async fn start_forwarding(
++    adapter: &mut impl RsdProvider,
++    handshake: &mut RsdHandshake,
++    port: u16,
++    service: &str,
++    prefer_wifi: bool,
++) -> Result<u16, IdeviceError> {
++    // companion_proxy handles one command per connection.
++    let mut proxy = step(STEP_TIMEOUT, CompanionProxy::connect_rsd(adapter, handshake)).await?;
++    let options = prefer_wifi.then(|| {
++        let mut options = Dictionary::new();
++        options.insert("PreferWifi".into(), Value::Boolean(true));
++        options
++    });
++    step(
++        STEP_TIMEOUT,
++        proxy.start_forwarding_service_port(port, Some(service), options),
++    )
++    .await
++}
++
++async fn stop_forwarding(
++    adapter: &mut impl RsdProvider,
++    handshake: &mut RsdHandshake,
++    port: u16,
++) {
++    let result = async {
++        let mut proxy =
++            step(STEP_TIMEOUT, CompanionProxy::connect_rsd(adapter, handshake)).await?;
++        step(STEP_TIMEOUT, proxy.stop_forwarding_service_port(port)).await
++    }
++    .await;
++    if let Err(e) = result {
++        tracing::warn!("Failed to stop forwarding Apple Watch port {port}: {e}");
++    }
++}
++
++/// Opens a forwarded port. The iPhone needs a moment before it listens on it.
++async fn connect_forwarded(
++    adapter: &mut impl RsdProvider,
++    port: u16,
++) -> Result<Idevice, IdeviceError> {
++    let mut attempt = 1;
++    loop {
++        match step(STEP_TIMEOUT, adapter.connect_to_service_port(port)).await {
++            Ok(stream) => return Ok(Idevice::new(stream, LABEL)),
++            Err(e) if attempt == CONNECT_ATTEMPTS => return Err(e),
++            Err(_) => {
++                attempt += 1;
++                tokio::time::sleep(CONNECT_DELAY).await;
++            }
++        }
++    }
++}
++
++/// Opens a lockdown session with the Watch, reusing the saved pair record so that the Watch only
++/// asks for trust the first time.
++async fn open_lockdown(
++    adapter: &mut impl RsdProvider,
++    port: u16,
++    record_path: &Path,
++    host_name: &str,
++) -> Result<(LockdownClient, PairingFile, bool), IdeviceError> {
++    let saved = std::fs::read(record_path)
++        .ok()
++        .and_then(|bytes| PairingFile::from_bytes(&bytes).ok());
++
++    if let Some(record) = &saved {
++        let mut lockdown = LockdownClient::new(connect_forwarded(adapter, port).await?);
++        match step(STEP_TIMEOUT, lockdown.start_session(record)).await {
++            Ok(legacy) => return Ok((lockdown, record.clone(), legacy)),
++            // The Watch did not answer, so nothing is known about the record. Keep it.
++            Err(IdeviceError::Timeout) => return Err(IdeviceError::Timeout),
++            Err(e) => tracing::warn!("Saved Apple Watch pair record was refused: {e}"),
++        }
++    }
++
++    let (host_id, system_buid) = match &saved {
++        Some(record) => (record.host_id.clone(), record.system_buid.clone()),
++        None => (new_id(), new_id()),
++    };
++    let mut lockdown = LockdownClient::new(connect_forwarded(adapter, port).await?);
++    let record = step(
++        PAIR_TIMEOUT,
++        lockdown.pair(host_id, system_buid, Some(host_name)),
++    )
++    .await
++    .map_err(|e| match e {
++        IdeviceError::Timeout => IdeviceError::InternalError(
++            "the trust prompt on the Apple Watch was not accepted in time".into(),
++        ),
++        other => other,
++    })?;
++    // Trust can be asked for again, so a failed save must not stop the installation.
++    if let Err(e) = record
++        .clone()
++        .serialize()
++        .and_then(|bytes| Ok(std::fs::write(record_path, bytes)?))
++    {
++        tracing::warn!("Failed to save the Apple Watch pair record: {e}");
++    }
++    let legacy = step(STEP_TIMEOUT, lockdown.start_session(&record)).await?;
++    Ok((lockdown, record, legacy))
++}
++
++/// Reads the UDID and name of the paired Watch. The Watch itself is asked, because recent iOS
++/// versions no longer list it in the companion_proxy registry.
++async fn identify(
++    adapter: &mut impl RsdProvider,
++    handshake: &mut RsdHandshake,
++    record_path: &Path,
++    host_name: &str,
++) -> Result<(String, String), IdeviceError> {
++    let port =
++        start_forwarding(adapter, handshake, LOCKDOWN_PORT, LOCKDOWN_SERVICE, false).await?;
++    let result = async {
++        let (mut lockdown, _, _) = open_lockdown(adapter, port, record_path, host_name).await?;
++        let udid = step(
++            STEP_TIMEOUT,
++            lockdown.get_value(Some("UniqueDeviceID"), None),
++        )
++        .await?;
++        let udid = udid
++            .as_string()
++            .ok_or_else(|| {
++                IdeviceError::UnexpectedResponse("missing Apple Watch UniqueDeviceID".into())
++            })?
++            .to_string();
++        let name = step(STEP_TIMEOUT, lockdown.get_value(Some("DeviceName"), None))
++            .await
++            .ok()
++            .and_then(|name| name.as_string().map(str::to_string))
++            .unwrap_or_else(|| "Apple Watch".into());
++        Ok((udid, name))
++    }
++    .await;
++    stop_forwarding(adapter, handshake, LOCKDOWN_PORT).await;
++    result
++}
++
++fn new_id() -> String {
++    uuid::Uuid::new_v4().to_string().to_uppercase()
++}
++
++async fn install(
++    adapter: &mut impl RsdProvider,
++    handshake: &mut RsdHandshake,
++    app_dir: &Path,
++    record_path: &Path,
++    host_name: &str,
++) -> Result<(), IdeviceError> {
++    let files = collect_files(app_dir)?;
++    let lockdown_port =
++        start_forwarding(adapter, handshake, LOCKDOWN_PORT, LOCKDOWN_SERVICE, false).await?;
++
++    let result = async {
++        let (mut lockdown, record, legacy) =
++            open_lockdown(adapter, lockdown_port, record_path, host_name).await?;
++        let mut delay = INSTALL_FIRST_DELAY;
++        let mut attempt = 1;
++        loop {
++            let result = transfer(
++                adapter, handshake, &mut lockdown, &record, legacy, app_dir, &files,
++            )
++            .await;
++            match result {
++                // Installing the iPhone app can leave a coordinator that holds the Watch app for a
++                // moment. This is an explicit refusal, so sending again is safe. Other failures
++                // are not retried: the Watch may already have accepted the app.
++                Err(e) if attempt < INSTALL_ATTEMPTS && is_coordinator_conflict(&e) => {
++                    tracing::warn!("Apple Watch installer is busy, attempt {attempt}: {e}");
++                    tokio::time::sleep(delay).await;
++                    delay = (delay * 2).min(INSTALL_MAX_DELAY);
++                    attempt += 1;
++                }
++                result => return result,
++            }
++        }
++    }
++    .await;
++
++    stop_forwarding(adapter, handshake, LOCKDOWN_PORT).await;
++    result
++}
++
++fn is_coordinator_conflict(error: &IdeviceError) -> bool {
++    let IdeviceError::InternalError(message) = error else {
++        return false;
++    };
++    message.contains("IXErrorDomain Code=48")
++        || message.contains("A coordinated install exists for this identity")
++        || (message.contains("process-scoped")
++            && message.contains("scoped to a different process"))
++}
++
++async fn transfer(
++    adapter: &mut impl RsdProvider,
++    handshake: &mut RsdHandshake,
++    lockdown: &mut LockdownClient,
++    record: &PairingFile,
++    legacy: bool,
++    app_dir: &Path,
++    files: &[PathBuf],
++) -> Result<(), IdeviceError> {
++    let (watch_port, ssl) = step(STEP_TIMEOUT, lockdown.start_service(ZIP_SERVICE)).await?;
++    let port = start_forwarding(adapter, handshake, watch_port, ZIP_SERVICE, true).await?;
++
++    let result = async {
++        let mut connection = connect_forwarded(adapter, port).await?;
++        if ssl {
++            step(STEP_TIMEOUT, connection.start_session(record, legacy)).await?;
++        }
++        send_app(&mut connection, app_dir, files).await?;
++        wait_for_install(&mut connection).await
++    }
++    .await;
++
++    stop_forwarding(adapter, handshake, watch_port).await;
++    result
++}
++
++fn collect_files(app_dir: &Path) -> Result<Vec<PathBuf>, IdeviceError> {
++    fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
++        for entry in std::fs::read_dir(dir)? {
++            let path = entry?.path();
++            if path.is_dir() {
++                walk(&path, files)?;
++            } else if path.is_file() {
++                files.push(path);
++            }
++        }
++        Ok(())
++    }
++    let mut files = Vec::new();
++    walk(app_dir, &mut files)?;
++    files.sort();
++    Ok(files)
++}
++
++async fn send_app(
++    connection: &mut Idevice,
++    app_dir: &Path,
++    files: &[PathBuf],
++) -> Result<(), IdeviceError> {
++    let app_name = app_dir
++        .file_name()
++        .ok_or_else(|| IdeviceError::InternalError("Watch app path has no name".into()))?
++        .to_string_lossy()
++        .into_owned();
++    let mut total = 0u64;
++    for file in files {
++        total += std::fs::metadata(file)?.len();
++    }
++
++    let options = dictionary([
++        ("DisableDeltaTransfer", 1.into()),
++        (
++            "InstallDeltaTypeKey",
++            "InstallDeltaTypeSparseIPAFiles".into(),
++        ),
++        ("IsUserInitiated", 1.into()),
++        ("PackageType", "Customer".into()),
++        ("PreferWifi", 1.into()),
++    ]);
++    let init = to_xml(dictionary([
++        ("InstallOptionsDictionary", options.into()),
++        ("InstallTransferredDirectory", 1.into()),
++        (
++            "MediaSubdir",
++            format!("PublicStaging/{app_name}.ipa").into(),
++        ),
++        ("UserInitiatedTransfer", 0.into()),
++    ]))?;
++    let mut frame = (init.len() as u32).to_be_bytes().to_vec();
++    frame.extend_from_slice(&init);
++    step(STEP_TIMEOUT, connection.send_raw(&frame)).await?;
++
++    let metadata = to_xml(dictionary([
++        ("RecordCount", (files.len() as i64 + 2).into()),
++        ("StandardDirectoryPerms", 16877.into()),
++        ("StandardFilePerms", (-32348).into()),
++        ("TotalUncompressedBytes", total.into()),
++        ("Version", 2.into()),
++    ]))?;
++    let directory = zip_header("META-INF/", &[])?;
++    step(STEP_TIMEOUT, connection.send_raw(&directory)).await?;
++    send_file(
++        connection,
++        "META-INF/com.apple.ZipMetadata.plist",
++        &metadata,
++    )
++    .await?;
++
++    for file in files {
++        let relative = file
++            .strip_prefix(app_dir)
++            .map_err(|e| IdeviceError::InternalError(e.to_string()))?
++            .to_string_lossy()
++            .replace('\\', "/");
++        let data = std::fs::read(file)?;
++        send_file(connection, &format!("Payload/{app_name}/{relative}"), &data).await?;
++    }
++    step(STEP_TIMEOUT, connection.send_raw(CENTRAL_DIRECTORY_HEADER)).await
++}
++
++async fn send_file(connection: &mut Idevice, name: &str, data: &[u8]) -> Result<(), IdeviceError> {
++    let header = zip_header(name, data)?;
++    step(STEP_TIMEOUT, connection.send_raw(&header)).await?;
++    for chunk in data.chunks(SEND_CHUNK) {
++        step(STEP_TIMEOUT, connection.send_raw(chunk)).await?;
++    }
++    Ok(())
++}
++
++async fn wait_for_install(connection: &mut Idevice) -> Result<(), IdeviceError> {
++    loop {
++        let message = step(PROGRESS_TIMEOUT, read_message(connection)).await?;
++        if install_finished(&message)? {
++            return Ok(());
++        }
++    }
++}
++
++async fn read_message(connection: &mut Idevice) -> Result<Dictionary, IdeviceError> {
++    let length = connection.read_raw(4).await?;
++    let length = u32::from_be_bytes([length[0], length[1], length[2], length[3]]) as usize;
++    let payload = connection.read_raw(length).await?;
++    Ok(plist::from_bytes(&payload)?)
++}
++
++/// Returns true once watchOS reports the app as installed, false while it is still working.
++fn install_finished(message: &Dictionary) -> Result<bool, IdeviceError> {
++    if message.get("Status").and_then(Value::as_string) == Some("DataComplete") {
++        return Ok(true);
++    }
++    let progress = message
++        .get("InstallProgressDict")
++        .and_then(Value::as_dictionary)
++        .ok_or_else(|| {
++            IdeviceError::UnexpectedResponse("missing Apple Watch install progress".into())
++        })?;
++    if let Some(error) = progress.get("Error").and_then(Value::as_string) {
++        let description = progress
++            .get("ErrorDescription")
++            .and_then(Value::as_string)
++            .unwrap_or("no description");
++        return Err(IdeviceError::InternalError(format!(
++            "the Apple Watch refused the app: {error}: {description}"
++        )));
++    }
++    Ok(false)
++}
++
++fn dictionary<const N: usize>(entries: [(&str, Value); N]) -> Dictionary {
++    entries
++        .into_iter()
++        .map(|(key, value)| (key.to_string(), value))
++        .collect()
++}
++
++fn to_xml(dictionary: Dictionary) -> Result<Vec<u8>, IdeviceError> {
++    let mut bytes = Vec::new();
++    Value::Dictionary(dictionary).to_writer_xml(&mut bytes)?;
++    Ok(bytes)
++}
++
++fn zip_header(name: &str, data: &[u8]) -> Result<Vec<u8>, IdeviceError> {
++    let size = u32::try_from(data.len()).map_err(|_| IdeviceError::IntegerOverflow)?;
++    let name_len = u16::try_from(name.len()).map_err(|_| IdeviceError::IntegerOverflow)?;
++    let mut header = Vec::with_capacity(30 + name.len() + ZIP_EXTRA.len());
++    header.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
++    // Version, flags, method (stored), time, date.
++    for value in [20u16, 0, 0, 0xbdef, 0x52ec] {
++        header.extend_from_slice(&value.to_le_bytes());
++    }
++    for value in [crc32(data), size, size] {
++        header.extend_from_slice(&value.to_le_bytes());
++    }
++    header.extend_from_slice(&name_len.to_le_bytes());
++    header.extend_from_slice(&(ZIP_EXTRA.len() as u16).to_le_bytes());
++    header.extend_from_slice(name.as_bytes());
++    header.extend_from_slice(ZIP_EXTRA);
++    Ok(header)
++}
++
++fn crc32(data: &[u8]) -> u32 {
++    !data.iter().fold(u32::MAX, |crc, byte| {
++        (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
++            (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
++        })
++    })
++}
++
++/// Reads the UDID and name of the paired Apple Watch, over an RSD tunnel to its iPhone.
++///
++/// The first call makes the Watch ask whether to trust this host and waits up to two minutes for
++/// the answer. The resulting pair record is saved, so later calls don't ask again.
++///
++/// # Arguments
++/// * [`provider`] - An adapter created by this library
++/// * [`handshake`] - An RSD handshake from the same provider
++/// * [`record_path`] - File to load the Watch pair record from and save it to. It holds a private
++///   key, so it must be inside the app's own container (null-terminated string)
++/// * [`host_name`] - Name shown in the trust prompt (null-terminated string)
++/// * [`out_udid`] - Set to the UDID. Free it with `idevice_string_free`
++/// * [`out_name`] - Set to the name. Free it with `idevice_string_free`
++///
++/// # Returns
++/// An IdeviceFfiError on error, null on success
++///
++/// # Safety
++/// `provider` and `handshake` must be valid pointers to handles allocated by this library
++/// The strings must be valid and null-terminated, and the out pointers must be valid
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn watch_app_identify_rsd(
++    provider: *mut AdapterHandle,
++    handshake: *mut RsdHandshakeHandle,
++    record_path: *const c_char,
++    host_name: *const c_char,
++    out_udid: *mut *mut c_char,
++    out_name: *mut *mut c_char,
++) -> *mut IdeviceFfiError {
++    if provider.is_null()
++        || handshake.is_null()
++        || record_path.is_null()
++        || host_name.is_null()
++        || out_udid.is_null()
++        || out_name.is_null()
++    {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let strings =
++        [record_path, host_name].map(|pointer| unsafe { CStr::from_ptr(pointer) }.to_str());
++    let [Ok(record_path), Ok(host_name)] = strings else {
++        return ffi_err!(IdeviceError::FfiInvalidString);
++    };
++
++    let result = run_sync_local(async move {
++        let provider = unsafe { &mut (*provider).0 };
++        let handshake = unsafe { &mut (*handshake).0 };
++        identify(provider, handshake, Path::new(record_path), host_name).await
++    });
++    let (udid, name) = match result {
++        Ok(identity) => identity,
++        Err(e) => return ffi_err!(e),
++    };
++    let (Ok(udid), Ok(name)) = (CString::new(udid), CString::new(name)) else {
++        return ffi_err!(IdeviceError::FfiInvalidString);
++    };
++    unsafe {
++        *out_udid = udid.into_raw();
++        *out_name = name.into_raw();
++    }
++    null_mut()
++}
++
++/// Installs a signed watchOS app on the paired Apple Watch, over an RSD tunnel to its iPhone.
++///
++/// Asks for trust like `watch_app_identify_rsd` if the Watch has not granted it yet.
++///
++/// # Arguments
++/// * [`provider`] - An adapter created by this library
++/// * [`handshake`] - An RSD handshake from the same provider
++/// * [`app_path`] - Path to the signed Watch .app directory (null-terminated string)
++/// * [`record_path`] - File to load the Watch pair record from and save it to. It holds a private
++///   key, so it must be inside the app's own container (null-terminated string)
++/// * [`host_name`] - Name shown in the trust prompt (null-terminated string)
++///
++/// # Returns
++/// An IdeviceFfiError on error, null on success
++///
++/// # Safety
++/// `provider` and `handshake` must be valid pointers to handles allocated by this library
++/// The strings must be valid and null-terminated
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn watch_app_install_rsd(
++    provider: *mut AdapterHandle,
++    handshake: *mut RsdHandshakeHandle,
++    app_path: *const c_char,
++    record_path: *const c_char,
++    host_name: *const c_char,
++) -> *mut IdeviceFfiError {
++    if provider.is_null()
++        || handshake.is_null()
++        || app_path.is_null()
++        || record_path.is_null()
++        || host_name.is_null()
++    {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let strings = [app_path, record_path, host_name]
++        .map(|pointer| unsafe { CStr::from_ptr(pointer) }.to_str());
++    let [Ok(app_path), Ok(record_path), Ok(host_name)] = strings else {
++        return ffi_err!(IdeviceError::FfiInvalidString);
++    };
++
++    let result = run_sync_local(async move {
++        let provider = unsafe { &mut (*provider).0 };
++        let handshake = unsafe { &mut (*handshake).0 };
++        install(
++            provider,
++            handshake,
++            Path::new(app_path),
++            Path::new(record_path),
++            host_name,
++        )
++        .await
++    });
++    match result {
++        Ok(()) => null_mut(),
++        Err(e) => ffi_err!(e),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use tokio::io::AsyncReadExt;
++
++    #[test]
++    fn crc32_matches_the_standard_check_value() {
++        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
++        assert_eq!(crc32(b""), 0);
++    }
++
++    #[test]
++    fn zip_header_describes_a_stored_file() {
++        let header = zip_header("a.txt", b"hello").unwrap();
++        assert_eq!(&header[..4], b"PK\x03\x04");
++        assert_eq!(&header[8..10], &[0, 0]);
++        assert_eq!(&header[14..18], &crc32(b"hello").to_le_bytes());
++        assert_eq!(&header[18..22], &5u32.to_le_bytes());
++        assert_eq!(&header[22..26], &5u32.to_le_bytes());
++        assert_eq!(&header[30..35], b"a.txt");
++        assert_eq!(header.len(), 35 + ZIP_EXTRA.len());
++    }
++
++    fn progress<const N: usize>(entries: [(&str, Value); N]) -> Dictionary {
++        dictionary([("InstallProgressDict", dictionary(entries).into())])
++    }
++
++    #[test]
++    fn reads_the_watch_install_replies() {
++        let done = dictionary([("Status", "DataComplete".into())]);
++        assert!(install_finished(&done).unwrap());
++
++        let working = progress([
++            ("PercentComplete", 40.into()),
++            ("Status", "Installing".into()),
++        ]);
++        assert!(!install_finished(&working).unwrap());
++
++        let busy = progress([
++            ("Error", "APIInternalError".into()),
++            (
++                "ErrorDescription",
++                "Error Domain=IXErrorDomain Code=48".into(),
++            ),
++        ]);
++        assert!(is_coordinator_conflict(
++            &install_finished(&busy).unwrap_err()
++        ));
++
++        let refused = progress([("Error", "ApplicationVerificationFailed".into())]);
++        assert!(!is_coordinator_conflict(
++            &install_finished(&refused).unwrap_err()
++        ));
++        assert!(install_finished(&Dictionary::new()).is_err());
++    }
++
++    #[tokio::test]
++    async fn sends_every_file_under_payload() {
++        let root = std::env::temp_dir().join(format!("watch-app-{}", new_id()));
++        let app = root.join("Watch.app");
++        std::fs::create_dir_all(app.join("PlugIns/W.appex")).unwrap();
++        std::fs::write(app.join("Info.plist"), b"info").unwrap();
++        std::fs::write(app.join("PlugIns/W.appex/W"), b"binary").unwrap();
++
++        let files = collect_files(&app).unwrap();
++        let (near, mut far) = tokio::io::duplex(64 * 1024);
++        let mut connection = Idevice::new(Box::new(near), "test");
++        send_app(&mut connection, &app, &files).await.unwrap();
++        drop(connection);
++        let mut sent = Vec::new();
++        far.read_to_end(&mut sent).await.unwrap();
++        std::fs::remove_dir_all(&root).unwrap();
++
++        let has = |needle: &[u8]| sent.windows(needle.len()).any(|window| window == needle);
++        assert!(has(b"PublicStaging/Watch.app.ipa"));
++        assert!(has(b"Payload/Watch.app/Info.plist"));
++        assert!(has(b"Payload/Watch.app/PlugIns/W.appex/W"));
++        assert!(sent.ends_with(CENTRAL_DIRECTORY_HEADER));
++    }
++}

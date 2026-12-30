@@ -1,0 +1,141 @@
+name: Build SideStore
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['README.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SIDESTORE: a6cb0e7
+  IDEVICE: v0.1.68-ss-3e55c84
+  SIDESIGN: 752d1ef # the commit that SIDESTORE uses
+
+jobs:
+  library:
+    name: Test the device library
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get the code and apply the patch
+        run: |
+          git clone --quiet --depth 1 --branch "$IDEVICE" https://github.com/SideStore/idevice
+          git -C idevice apply --verbose ../patches/idevice.patch
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            idevice/target
+          key: library-${{ env.IDEVICE }}-${{ hashFiles('patches/idevice.patch') }}
+          restore-keys: library-${{ env.IDEVICE }}-
+      - name: Test
+        run: cargo test -p idevice-ffi --lib watch_app
+        working-directory: idevice
+
+  signing:
+    name: Test signing
+    runs-on: ubuntu-latest
+    container: swift:6.2-noble
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get the code and apply the patch
+        run: |
+          apt-get update -qq && apt-get install -yqq curl libssl-dev libcurl4-openssl-dev libxml2-dev zlib1g-dev
+          git clone --quiet https://github.com/SideStore/SideSign
+          git -C SideSign checkout --quiet "$SIDESIGN"
+          git -C SideSign apply ../patches/SideSign.patch
+      # Needed by AnisetteKit on Linux. SideSign's own workflow gets it the same way.
+      - name: Get Unicorn
+        run: |
+          mkdir unicorn
+          curl -fsSL https://github.com/mahee96/unicorn/releases/latest/download/unicorn-linux-x86_64.tar.gz | tar -xz -C unicorn
+          cp -r unicorn/include/unicorn /usr/include/
+          cp unicorn/lib/libunicorn.a /usr/lib/
+      - name: Test
+        run: swift test --filter "(?i)watch|signin|grandslam"
+        working-directory: SideSign
+
+  app:
+    name: Build the app
+    runs-on: xcode-27
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the code and apply the patches
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          git clone --quiet https://github.com/SideStore/SideStore sidestore
+          git -C sidestore checkout --quiet "$SIDESTORE"
+          git -C sidestore submodule update --quiet --init --recursive
+          git clone --quiet --depth 1 --branch "$IDEVICE" https://github.com/SideStore/idevice
+          git -C idevice apply ../patches/idevice.patch
+          git -C sidestore/Dependencies/SideSign apply "$PWD/patches/SideSign.patch"
+          git -C sidestore/Dependencies/minimuxer apply "$PWD/patches/minimuxer.patch"
+          git -C sidestore apply "$PWD/patches/SideStore.patch"
+
+      - uses: actions/cache/restore@v4
+        id: rust
+        with:
+          path: |
+            ~/.cargo/registry
+            idevice/target
+          key: app-${{ env.IDEVICE }}-${{ hashFiles('patches/idevice.patch') }}
+          restore-keys: app-${{ env.IDEVICE }}-
+
+      # SideStore normally downloads this library ready-made, without the Watch calls.
+      - name: Build the device library
+        run: |
+          rustup target add aarch64-apple-ios
+          (
+            cd idevice/ffi
+            BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(xcrun --sdk iphoneos --show-sdk-path)" IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+              cargo build --release --target aarch64-apple-ios --features obfuscate
+          )
+          cp idevice/ffi/idevice.h idevice/swift/include/idevice.h
+          grep -n "watch_app_" idevice/swift/include/idevice.h
+          xcodebuild -create-xcframework \
+            -library idevice/target/aarch64-apple-ios/release/libidevice_ffi.a -headers idevice/swift/include \
+            -output sidestore/Dependencies/minimuxer/DeviceGateway/IDevice.xcframework
+          python3 use-local-library.py sidestore/Dependencies/minimuxer/DeviceGateway/Package.swift
+
+      # Saved here, so that it is kept when building SideStore fails.
+      - uses: actions/cache/save@v4
+        if: steps.rust.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            idevice/target
+          key: ${{ steps.rust.outputs.cache-primary-key }}
+
+      - name: Build SideStore
+        run: |
+          set -o pipefail
+          brew install --quiet ldid
+          make -B build 2>&1 | tee build.log | grep -E "error:|ARCHIVE (SUCCEEDED|FAILED)"
+          make fakesign ipa > package.log
+        working-directory: sidestore
+
+      - name: Show the end of the build log
+        if: failure()
+        run: tail -120 sidestore/build.log || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Build log
+          path: sidestore/build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-ipa
+          path: sidestore/SideStore.ipa
+          if-no-files-found: error
+          retention-days: 30
