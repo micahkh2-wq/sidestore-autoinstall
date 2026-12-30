@@ -333,10 +333,10 @@ index 0000000..ba091e3
 +}
 diff --git a/SideStore/Core/AutoUpdate/UpdateWatcher.swift b/SideStore/Core/AutoUpdate/UpdateWatcher.swift
 new file mode 100644
-index 0000000..91b5c65
+index 0000000..ebf47dd
 --- /dev/null
 +++ b/SideStore/Core/AutoUpdate/UpdateWatcher.swift
-@@ -0,0 +1,439 @@
+@@ -0,0 +1,441 @@
 +//
 +//  UpdateWatcher.swift
 +//  SideStore
@@ -458,12 +458,14 @@ index 0000000..91b5c65
 +                          message: "SideStore can only keep an app up to date that it installed itself (\(bundleID)).")
 +                return
 +            }
-+            let isOn = self.settings?.bundleID == bundleID
++            // Another address is a new question, even for the same app: whoever sent the link may want to replace it.
++            let isOn = self.settings?.bundleID == bundleID && self.settings?.feed == feed
++            let current = self.settings.map { "\n\nThis replaces the updates from \($0.feed.host ?? "") for \($0.bundleID)." } ?? ""
 +            let alert = UIAlertController(
 +                title: isOn ? "\(name) Updates Itself" : "Keep \(name) Up to Date?",
 +                message: isOn
 +                    ? "\(self.status)\n\nSideStore checks \(host) once a minute."
-+                    : "SideStore will check \(host) once a minute and install new versions of \(name) without asking. Only allow this if you just asked for it in \(name).",
++                    : "SideStore will check \(host) once a minute and install new versions of \(name) without asking. Only allow this if you just asked for it in \(name).\(current)",
 +                preferredStyle: .alert
 +            )
 +            alert.addAction(UIAlertAction(title: isOn ? "Keep On" : "Allow", style: .default) { _ in
