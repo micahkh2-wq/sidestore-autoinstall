@@ -333,7 +333,7 @@ index 0000000..ba091e3
 +}
 diff --git a/SideStore/Core/AutoUpdate/UpdateWatcher.swift b/SideStore/Core/AutoUpdate/UpdateWatcher.swift
 new file mode 100644
-index 0000000..ebf47dd
+index 0000000..79457dc
 --- /dev/null
 +++ b/SideStore/Core/AutoUpdate/UpdateWatcher.swift
 @@ -0,0 +1,441 @@
@@ -472,7 +472,7 @@ index 0000000..ebf47dd
 +                self.use(Settings(bundleID: bundleID, feed: feed, token: token))
 +                guard !isOn else { return }
 +                self.show(from: presenter, title: "Done",
-+                          message: "Leave LocalDevVPN turned on and don't swipe SideStore away. After restarting your iPhone, open SideStore once.")
++                          message: "Leave the VPN for SideStore turned on and don't swipe SideStore away. After restarting your iPhone, open SideStore once.")
 +            })
 +            if isOn {
 +                alert.addAction(UIAlertAction(title: "Turn Off", style: .destructive) { _ in self.use(nil) })
@@ -536,7 +536,7 @@ index 0000000..ebf47dd
 +                self.note("Version \(newer) is waiting: \(error.asOperationError.localizedDescription)")
 +                if self.remindedAboutBuild != newer {
 +                    self.remindedAboutBuild = newer
-+                    self.notify("Version \(newer) of \(app.name) is ready", "Connect to Wi-Fi and turn on LocalDevVPN to get it.")
++                    self.notify("Version \(newer) of \(app.name) is ready", "Connect to Wi-Fi and turn on the VPN for SideStore to get it.")
 +                }
 +                return
 +            }
