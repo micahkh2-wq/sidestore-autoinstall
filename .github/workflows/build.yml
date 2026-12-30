@@ -61,15 +61,24 @@ jobs:
         working-directory: SideSign
 
   app:
-    name: Build the app
-    runs-on: xcode-27
+    # SideStore is made with Xcode 27.2, but those Macs are sometimes all taken. So a second kind of Mac builds it too.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mac: xcode-27
+            xcode: "27.2"
+          - mac: macos-26-intel
+            xcode: "26.6"
+    name: Build the app (${{ matrix.mac }})
+    runs-on: ${{ matrix.mac }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
 
       - name: Get the code and apply the patches
         run: |
-          sudo xcode-select -s /Applications/Xcode_27.2.app
+          sudo xcode-select -s /Applications/Xcode_${{ matrix.xcode }}.app
           git clone --quiet https://github.com/SideStore/SideStore sidestore
           git -C sidestore checkout --quiet "$SIDESTORE"
           git -C sidestore submodule update --quiet --init --recursive
@@ -85,8 +94,8 @@ jobs:
           path: |
             ~/.cargo/registry
             idevice/target
-          key: app-${{ env.IDEVICE }}-${{ hashFiles('patches/idevice.patch') }}
-          restore-keys: app-${{ env.IDEVICE }}-
+          key: app-${{ matrix.mac }}-${{ env.IDEVICE }}-${{ hashFiles('patches/idevice.patch') }}
+          restore-keys: app-${{ matrix.mac }}-${{ env.IDEVICE }}-
 
       # SideStore normally downloads this library ready-made, without the Watch calls.
       - name: Build the device library
@@ -128,14 +137,14 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Build log
+          name: Build log (${{ matrix.mac }})
           path: sidestore/build.log
           if-no-files-found: ignore
           retention-days: 7
 
       - uses: actions/upload-artifact@v4
         with:
-          name: SideStore-ipa
+          name: SideStore-ipa-${{ matrix.mac }}
           path: sidestore/SideStore.ipa
           if-no-files-found: error
           retention-days: 30
